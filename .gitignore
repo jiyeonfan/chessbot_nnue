@@ -1,0 +1,12 @@
+/target/
+/third_party/
+/data/
+/nets/
+/logs/
+/checkpoints/
+/checkpoints_*/
+/engines/
+/fastchess
+/config.json
+/scripts/*.log
+*.Zone.Identifier

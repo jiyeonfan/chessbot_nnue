@@ -1,0 +1,13 @@
+[package]
+name = "datagen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "datagen"
+path = "src/main.rs"
+
+[dependencies]
+engine.workspace = true
+viriformat.workspace = true

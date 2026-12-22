@@ -1,0 +1,16 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "engine"
+path = "src/bin/engine.rs"
+
+[dependencies]
+cozy-chess.workspace = true
+
+[features]
+default = []
+pext = ["cozy-chess/pext"]

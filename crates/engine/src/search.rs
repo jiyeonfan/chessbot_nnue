@@ -1,0 +1,876 @@
+//! Iterative-deepening alpha-beta search with transposition table,
+//! quiescence search and baseline move ordering.
+//!
+//! All per-node storage is preallocated inside `Searcher` (fixed arrays and
+//! pre-sized buffers); no heap allocation happens in the search hot path.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cozy_chess::{Board, Color, File, Move, Piece, Square};
+
+use crate::eval::{self, MATERIAL};
+use crate::nnue::{Accumulator, Network};
+use crate::tt::{
+    TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
+};
+
+pub const MAX_PLY: usize = 128;
+pub const INF: i32 = 32_000;
+pub const MAX_MOVES: usize = 256;
+
+pub const NULL_MOVE: Move = Move { from: Square::A1, to: Square::A1, promotion: None };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchLimits {
+    /// Maximum iterative-deepening depth.
+    pub depth: Option<u8>,
+    /// Hard node limit: abort the current iteration immediately when reached.
+    pub nodes: Option<u64>,
+    /// Soft node limit: finish the current iteration, then stop.
+    pub soft_nodes: Option<u64>,
+    /// Fixed time per move in milliseconds.
+    pub movetime: Option<u64>,
+    pub wtime: Option<u64>,
+    pub btime: Option<u64>,
+    pub winc: Option<u64>,
+    pub binc: Option<u64>,
+    pub movestogo: Option<u32>,
+    /// Search until `stop` is set (no inherent limits).
+    pub infinite: bool,
+    /// Extra safety margin subtracted from clock allocations (ms).
+    pub move_overhead: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchResult {
+    pub best_move: Option<Move>,
+    pub score: i32,
+    pub depth: u8,
+    pub seldepth: u8,
+    pub nodes: u64,
+    pub time_ms: u64,
+}
+
+#[inline(always)]
+pub fn pack_move(mv: Move) -> u16 {
+    let from = mv.from as u16;
+    let to = mv.to as u16;
+    let promo = match mv.promotion {
+        None => 0u16,
+        Some(p) => p as u16 + 1,
+    };
+    from | (to << 6) | (promo << 12)
+}
+
+#[inline(always)]
+pub fn unpack_move(v: u16) -> Option<Move> {
+    if v == 0 {
+        return None;
+    }
+    let from = Square::index((v & 63) as usize);
+    let to = Square::index(((v >> 6) & 63) as usize);
+    let promo = (v >> 12) & 7;
+    let promotion = if promo == 0 {
+        None
+    } else if promo <= 6 {
+        Some(Piece::index((promo - 1) as usize))
+    } else {
+        return None;
+    };
+    Some(Move { from, to, promotion })
+}
+
+pub struct Searcher {
+    pub tt: TranspositionTable,
+    pub net: Option<Arc<Network>>,
+    pub print_info: bool,
+    stop: Arc<AtomicBool>,
+    board: Board,
+    board_stack: Box<[Board; MAX_PLY]>,
+    key_stack: [u64; MAX_PLY],
+    acc_stack: Box<[[Accumulator; 2]; MAX_PLY]>,
+    move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]>,
+    score_buf: Box<[[i32; MAX_MOVES]; MAX_PLY]>,
+    killers: [[Move; 2]; MAX_PLY],
+    history: [[[i32; 64]; 64]; 2],
+    root_history: Vec<u64>,
+    nodes: u64,
+    seldepth: u8,
+    aborted: bool,
+    start: Instant,
+    hard_deadline: Option<Instant>,
+    soft_deadline: Option<Instant>,
+    node_limit: Option<u64>,
+    soft_nodes: Option<u64>,
+}
+
+impl Searcher {
+    pub fn new(hash_mb: usize) -> Self {
+        let boards: Vec<Board> = (0..MAX_PLY).map(|_| Board::startpos()).collect();
+        let board_stack: Box<[Board; MAX_PLY]> = boards.into_boxed_slice().try_into().ok().unwrap();
+        let acc: Vec<[Accumulator; 2]> = vec![[Accumulator::default(); 2]; MAX_PLY];
+        let acc_stack: Box<[[Accumulator; 2]; MAX_PLY]> = acc.into_boxed_slice().try_into().ok().unwrap();
+        let mv: Vec<[Move; MAX_MOVES]> = vec![[NULL_MOVE; MAX_MOVES]; MAX_PLY];
+        let move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]> = mv.into_boxed_slice().try_into().ok().unwrap();
+        let sc: Vec<[i32; MAX_MOVES]> = vec![[0; MAX_MOVES]; MAX_PLY];
+        let score_buf: Box<[[i32; MAX_MOVES]; MAX_PLY]> = sc.into_boxed_slice().try_into().ok().unwrap();
+
+        Self {
+            tt: TranspositionTable::new(hash_mb),
+            net: None,
+            print_info: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            board: Board::startpos(),
+            board_stack,
+            key_stack: [0; MAX_PLY],
+            acc_stack,
+            move_buf,
+            score_buf,
+            killers: [[NULL_MOVE; 2]; MAX_PLY],
+            history: [[[0; 64]; 64]; 2],
+            root_history: Vec::new(),
+            nodes: 0,
+            seldepth: 0,
+            aborted: false,
+            start: Instant::now(),
+            hard_deadline: None,
+            soft_deadline: None,
+            node_limit: None,
+            soft_nodes: None,
+        }
+    }
+
+    pub fn stop_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    /// Clears the cooperative stop flag. Must be called before starting a new
+    /// search (callers do this in the controlling thread to avoid races).
+    pub fn reset_stop(&self) {
+        self.stop.store(false, Ordering::Relaxed);
+    }
+
+    pub fn set_hash(&mut self, hash_mb: usize) {
+        self.tt = TranspositionTable::new(hash_mb);
+    }
+
+    pub fn set_network(&mut self, net: Option<Arc<Network>>) {
+        self.net = net;
+    }
+
+    pub fn clear_state(&mut self) {
+        self.tt.clear();
+        self.killers = [[NULL_MOVE; 2]; MAX_PLY];
+        self.history = [[[0; 64]; 64]; 2];
+        self.root_history.clear();
+    }
+
+    pub fn board(&self) -> &Board {
+        &self.board
+    }
+
+    /// Runs iterative deepening from `board`. `history` contains position
+    /// hashes from before `board` (oldest first) for repetition detection.
+    pub fn search(&mut self, board: &Board, history: &[u64], limits: &SearchLimits) -> SearchResult {
+        self.nodes = 0;
+        self.seldepth = 0;
+        self.aborted = false;
+        self.start = Instant::now();
+        self.tt.new_search();
+        self.killers = [[NULL_MOVE; 2]; MAX_PLY];
+        // Age history slightly to keep ordering fresh between searches.
+        for color in &mut self.history {
+            for from in color.iter_mut() {
+                for entry in from.iter_mut() {
+                    *entry /= 2;
+                }
+            }
+        }
+        self.root_history.clear();
+        self.root_history.extend_from_slice(history);
+
+        self.board = board.clone();
+        self.board_stack[0] = board.clone();
+        self.key_stack[0] = board.hash();
+        self.acc_stack[0] = [Accumulator::default(); 2];
+        if let Some(net) = self.net.as_deref() {
+            net.init_accumulators(&self.board, &mut self.acc_stack[0]);
+        }
+
+        // Time management.
+        self.hard_deadline = None;
+        self.soft_deadline = None;
+        self.node_limit = limits.nodes;
+        self.soft_nodes = limits.soft_nodes;
+
+        if let Some(mt) = limits.movetime {
+            let hard = mt.saturating_sub(limits.move_overhead.min(mt / 2)).max(1);
+            let soft = (hard * 8 / 10).max(1);
+            self.soft_deadline = Some(self.start + Duration::from_millis(soft));
+            self.hard_deadline = Some(self.start + Duration::from_millis(hard));
+        } else if !limits.infinite {
+            let stm = board.side_to_move();
+            let (time_left, inc) = match stm {
+                Color::White => (limits.wtime, limits.winc.unwrap_or(0)),
+                Color::Black => (limits.btime, limits.binc.unwrap_or(0)),
+            };
+            if let Some(t) = time_left {
+                let moves_to_go = limits.movestogo.unwrap_or(30).max(1) as u64;
+                let base = t / moves_to_go + inc;
+                let overhead = limits.move_overhead;
+                let hard_alloc = (base.saturating_mul(3)).min(t / 2).max(1);
+                let soft_alloc = (base * 6 / 10).max(1);
+                let hard = hard_alloc.saturating_sub(overhead.min(hard_alloc / 2)).max(1);
+                let soft = soft_alloc.saturating_sub(overhead.min(soft_alloc / 2)).max(1);
+                self.soft_deadline = Some(self.start + Duration::from_millis(soft));
+                self.hard_deadline = Some(self.start + Duration::from_millis(hard));
+            }
+        }
+
+        // Root move generation.
+        let mut root_count = 0usize;
+        {
+            let board_ref = &self.board;
+            let moves = &mut self.move_buf[0];
+            board_ref.generate_moves(|pm| {
+                for mv in pm {
+                    if root_count < MAX_MOVES {
+                        moves[root_count] = mv;
+                        root_count += 1;
+                    }
+                }
+                false
+            });
+        }
+        if root_count == 0 {
+            return SearchResult {
+                best_move: None,
+                score: if self.board.checkers().is_empty() { 0 } else { -MATE_SCORE },
+                depth: 0,
+                seldepth: 0,
+                nodes: 0,
+                time_ms: 0,
+            };
+        }
+
+        let root_key = self.board.hash();
+        let tt_move = self.tt.probe(root_key, 0).and_then(|p| unpack_move(p.mv));
+        let stm = self.board.side_to_move() as usize;
+        for i in 0..root_count {
+            let mv = self.move_buf[0][i];
+            self.score_buf[0][i] = score_move_impl(&self.board, mv, tt_move, &self.killers[0], &self.history);
+        }
+        // Put TT move / best static move first for iteration 1.
+        let mut best_idx = 0;
+        for i in 1..root_count {
+            if self.score_buf[0][i] > self.score_buf[0][best_idx] {
+                best_idx = i;
+            }
+        }
+        if best_idx != 0 {
+            self.move_buf[0].swap(0, best_idx);
+            self.score_buf[0].swap(0, best_idx);
+        }
+
+        let max_depth = limits.depth.unwrap_or(64).min(64);
+        let mut best_move = self.move_buf[0][0];
+        let mut best_score = 0i32;
+        let mut completed_depth = 0u8;
+
+        for depth in 1..=max_depth {
+            if self.should_stop_root() {
+                break;
+            }
+            let mut alpha = -INF;
+            let mut local_best: Option<Move> = None;
+            let mut local_best_idx = 0usize;
+            let mut local_score = -INF;
+
+            for i in 0..root_count {
+                if self.should_stop_root() {
+                    break;
+                }
+                let mv = self.move_buf[0][i];
+                self.make_move(0, mv);
+                let score = -self.negamax(depth as i32 - 1, -INF, -alpha, 1);
+                self.unmake_move(0);
+                if self.aborted {
+                    break;
+                }
+                if score > local_score {
+                    local_score = score;
+                    local_best = Some(mv);
+                    local_best_idx = i;
+                }
+                if score > alpha {
+                    alpha = score;
+                }
+            }
+
+            if self.aborted {
+                if completed_depth == 0 {
+                    if let Some(mv) = local_best {
+                        best_move = mv;
+                        best_score = local_score;
+                    }
+                }
+                break;
+            }
+            let Some(mv) = local_best else { break };
+            best_move = mv;
+            best_score = local_score;
+            completed_depth = depth as u8;
+            // Keep best move at the front across iterations.
+            if local_best_idx != 0 {
+                self.move_buf[0].swap(0, local_best_idx);
+            }
+            self.tt.store(root_key, pack_move(best_move), best_score, depth as i32, BOUND_EXACT, 0);
+
+            if self.print_info {
+                let elapsed = self.elapsed_ms();
+                let nps = if elapsed > 0 { self.nodes * 1000 / elapsed } else { self.nodes * 1000 };
+                println!(
+                    "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {}",
+                    depth,
+                    self.seldepth,
+                    format_score(best_score),
+                    self.nodes,
+                    nps,
+                    self.tt.hashfull(),
+                    elapsed
+                );
+            }
+
+            // Stop conditions checked between iterations (soft limit).
+            if let Some(soft) = self.soft_nodes {
+                if self.nodes >= soft {
+                    break;
+                }
+            }
+            if let Some(deadline) = self.soft_deadline {
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if best_score.abs() > MATE_THRESHOLD {
+                break;
+            }
+            let _ = stm;
+        }
+
+        let time_ms = self.elapsed_ms();
+        SearchResult {
+            best_move: Some(best_move),
+            score: best_score,
+            depth: completed_depth,
+            seldepth: self.seldepth,
+            nodes: self.nodes,
+            time_ms,
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    fn should_stop_root(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if let Some(limit) = self.node_limit {
+            if self.nodes >= limit {
+                self.aborted = true;
+                return true;
+            }
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            self.aborted = true;
+            return true;
+        }
+        if let Some(deadline) = self.hard_deadline {
+            if Instant::now() >= deadline {
+                self.aborted = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn check_stop(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if let Some(limit) = self.node_limit {
+            if self.nodes >= limit {
+                self.aborted = true;
+                return true;
+            }
+        }
+        if self.nodes & 1023 == 0 {
+            if self.stop.load(Ordering::Relaxed) {
+                self.aborted = true;
+                return true;
+            }
+            if let Some(deadline) = self.hard_deadline {
+                if Instant::now() >= deadline {
+                    self.aborted = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn evaluate(&self, ply: usize) -> i32 {
+        if let Some(net) = self.net.as_deref() {
+            let stm = self.board.side_to_move() as usize;
+            let acc = &self.acc_stack[ply];
+            net.evaluate(&acc[stm], &acc[1 - stm])
+        } else {
+            eval::evaluate(&self.board)
+        }
+    }
+
+    #[inline]
+    fn is_repetition(&self, ply: usize) -> bool {
+        let key = self.key_stack[ply];
+        let mut i = ply as isize - 2;
+        while i >= 0 {
+            if self.key_stack[i as usize] == key {
+                return true;
+            }
+            i -= 2;
+        }
+        for &h in &self.root_history {
+            if h == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn insufficient_material(&self) -> bool {
+        let b = &self.board;
+        if !b.pieces(Piece::Pawn).is_empty()
+            || !b.pieces(Piece::Rook).is_empty()
+            || !b.pieces(Piece::Queen).is_empty()
+        {
+            return false;
+        }
+        let knights = b.pieces(Piece::Knight).len();
+        let bishops = b.pieces(Piece::Bishop).len();
+        if knights + bishops <= 1 {
+            return true;
+        }
+        if knights == 0 && bishops == 2 {
+            let mut it = b.pieces(Piece::Bishop).iter();
+            let a = it.next().unwrap() as usize;
+            let c = it.next().unwrap() as usize;
+            if ((a ^ (a >> 3)) & 1) == ((c ^ (c >> 3)) & 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Applies feature changes for `mv` to the accumulators at `ply + 1`.
+    #[inline]
+    fn update_accumulators(&mut self, ply: usize, parent: &Board, mv: Move) {
+        let Some(net) = self.net.as_deref() else { return };
+        self.acc_stack[ply + 1] = self.acc_stack[ply];
+        let acc_next = &mut self.acc_stack[ply + 1];
+
+        let mut edit = |color: Color, piece: Piece, sq: Square, add: bool| {
+            for p in [Color::White, Color::Black] {
+                let idx = Network::feature_index(p, color == p, piece, sq);
+                if add {
+                    acc_next[p as usize].add_feature(idx, net);
+                } else {
+                    acc_next[p as usize].remove_feature(idx, net);
+                }
+            }
+        };
+
+        let us = parent.side_to_move();
+        let them = !us;
+        let moved = parent.piece_on(mv.from).expect("move from empty square");
+        let is_castle = parent.color_on(mv.to) == Some(us);
+
+        if is_castle {
+            let (king_file, rook_file) = if mv.from.file() < mv.to.file() {
+                (File::G, File::F)
+            } else {
+                (File::C, File::D)
+            };
+            let rank = mv.from.rank();
+            edit(us, Piece::King, mv.from, false);
+            edit(us, Piece::King, Square::new(king_file, rank), true);
+            edit(us, Piece::Rook, mv.to, false);
+            edit(us, Piece::Rook, Square::new(rook_file, rank), true);
+        } else {
+            if let Some(victim) = parent.piece_on(mv.to) {
+                edit(them, victim, mv.to, false);
+            } else if moved == Piece::Pawn && mv.from.file() != mv.to.file() {
+                // En passant capture.
+                let captured_sq = Square::new(mv.to.file(), mv.from.rank());
+                edit(them, Piece::Pawn, captured_sq, false);
+            }
+            let placed = mv.promotion.unwrap_or(moved);
+            edit(us, moved, mv.from, false);
+            edit(us, placed, mv.to, true);
+        }
+    }
+
+    #[inline]
+    fn make_move(&mut self, ply: usize, mv: Move) {
+        let parent = self.board.clone();
+        self.board_stack[ply] = parent.clone();
+        self.update_accumulators(ply, &parent, mv);
+        self.board.play_unchecked(mv);
+        self.key_stack[ply + 1] = self.board.hash();
+    }
+
+    #[inline]
+    fn unmake_move(&mut self, ply: usize) {
+        self.board = self.board_stack[ply].clone();
+    }
+
+    fn negamax(&mut self, depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+        self.nodes += 1;
+        if self.check_stop() {
+            return 0;
+        }
+        if ply > self.seldepth as usize {
+            self.seldepth = ply as u8;
+        }
+        if ply >= MAX_PLY - 1 {
+            return self.evaluate(ply);
+        }
+        if self.board.halfmove_clock() >= 100 || self.is_repetition(ply) || self.insufficient_material() {
+            return 0;
+        }
+
+        let key = self.board.hash();
+        let tt_move = self.tt.probe(key, ply).and_then(|p| unpack_move(p.mv));
+
+        if depth <= 0 {
+            return self.qsearch(alpha, beta, ply, tt_move);
+        }
+
+        if let Some(probe) = self.tt.probe(key, ply) {
+            if probe.depth >= depth {
+                match probe.bound {
+                    BOUND_EXACT => return probe.score,
+                    BOUND_LOWER if probe.score >= beta => return probe.score,
+                    BOUND_UPPER if probe.score <= alpha => return probe.score,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut count = 0usize;
+        {
+            let board = &self.board;
+            let moves = &mut self.move_buf[ply];
+            board.generate_moves(|pm| {
+                for mv in pm {
+                    if count < MAX_MOVES {
+                        moves[count] = mv;
+                        count += 1;
+                    }
+                }
+                false
+            });
+        }
+        if count == 0 {
+            return if self.board.checkers().is_empty() { 0 } else { -MATE_SCORE + ply as i32 };
+        }
+
+        for i in 0..count {
+            let mv = self.move_buf[ply][i];
+            let score = score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
+            self.score_buf[ply][i] = score;
+        }
+
+        let alpha_orig = alpha;
+        let mut best_score = -INF;
+        let mut best_move = NULL_MOVE;
+        let stm = self.board.side_to_move() as usize;
+
+        for i in 0..count {
+            // Selection sort: bring the highest-scoring remaining move forward.
+            let mut best_i = i;
+            for j in (i + 1)..count {
+                if self.score_buf[ply][j] > self.score_buf[ply][best_i] {
+                    best_i = j;
+                }
+            }
+            if best_i != i {
+                self.move_buf[ply].swap(i, best_i);
+                self.score_buf[ply].swap(i, best_i);
+            }
+
+            let mv = self.move_buf[ply][i];
+            let quiet = is_quiet_move(&self.board, mv);
+
+            self.make_move(ply, mv);
+            let score = -self.negamax(depth - 1, -beta, -alpha, ply + 1);
+            self.unmake_move(ply);
+            if self.aborted {
+                return 0;
+            }
+
+            if score > best_score {
+                best_score = score;
+                best_move = mv;
+            }
+            if score > alpha {
+                alpha = score;
+                if alpha >= beta {
+                    if quiet {
+                        if self.killers[ply][0] != mv {
+                            self.killers[ply][1] = self.killers[ply][0];
+                            self.killers[ply][0] = mv;
+                        }
+                        let bonus = depth * depth;
+                        let h = &mut self.history[stm][mv.from as usize][mv.to as usize];
+                        *h = (*h + bonus).min(800_000);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let bound = if best_score >= beta {
+            BOUND_LOWER
+        } else if best_score <= alpha_orig {
+            BOUND_UPPER
+        } else {
+            BOUND_EXACT
+        };
+        let mv_bits = if best_move == NULL_MOVE { 0 } else { pack_move(best_move) };
+        self.tt.store(key, mv_bits, best_score, depth, bound, ply);
+        best_score
+    }
+
+    fn qsearch(&mut self, mut alpha: i32, beta: i32, ply: usize, tt_move: Option<Move>) -> i32 {
+        self.nodes += 1;
+        if self.check_stop() {
+            return 0;
+        }
+        if ply > self.seldepth as usize {
+            self.seldepth = ply as u8;
+        }
+        if ply >= MAX_PLY - 1 {
+            return self.evaluate(ply);
+        }
+        if self.board.halfmove_clock() >= 100 || self.is_repetition(ply) || self.insufficient_material() {
+            return 0;
+        }
+
+        let in_check = !self.board.checkers().is_empty();
+        let mut best_score;
+        if !in_check {
+            let stand_pat = self.evaluate(ply);
+            if stand_pat >= beta {
+                return stand_pat;
+            }
+            if stand_pat > alpha {
+                alpha = stand_pat;
+            }
+            best_score = stand_pat;
+        } else {
+            best_score = -INF;
+        }
+
+        let mut count = 0usize;
+        {
+            let board = &self.board;
+            let moves = &mut self.move_buf[ply];
+            board.generate_moves(|pm| {
+                for mv in pm {
+                    if count < MAX_MOVES {
+                        moves[count] = mv;
+                        count += 1;
+                    }
+                }
+                false
+            });
+        }
+
+        // Filter to tactical moves unless in check.
+        let mut kept = 0usize;
+        if in_check {
+            for i in 0..count {
+                let mv = self.move_buf[ply][i];
+                self.score_buf[ply][i] =
+                    score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
+            }
+            kept = count;
+        } else {
+            for i in 0..count {
+                let mv = self.move_buf[ply][i];
+                if is_tactical_move(&self.board, mv) {
+                    let score =
+                        score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
+                    self.move_buf[ply][kept] = mv;
+                    self.score_buf[ply][kept] = score;
+                    kept += 1;
+                }
+            }
+        }
+
+        if kept == 0 {
+            if in_check {
+                return -MATE_SCORE + ply as i32;
+            }
+            return best_score;
+        }
+
+        for i in 0..kept {
+            let mut best_i = i;
+            for j in (i + 1)..kept {
+                if self.score_buf[ply][j] > self.score_buf[ply][best_i] {
+                    best_i = j;
+                }
+            }
+            if best_i != i {
+                self.move_buf[ply].swap(i, best_i);
+                self.score_buf[ply].swap(i, best_i);
+            }
+
+            let mv = self.move_buf[ply][i];
+            self.make_move(ply, mv);
+            let score = -self.qsearch(-beta, -alpha, ply + 1, None);
+            self.unmake_move(ply);
+            if self.aborted {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+        best_score
+    }
+}
+
+#[inline]
+fn format_score(score: i32) -> String {
+    if score > MATE_THRESHOLD {
+        let plies = MATE_SCORE - score;
+        format!("mate {}", (plies + 1) / 2)
+    } else if score < -MATE_THRESHOLD {
+        let plies = MATE_SCORE + score;
+        format!("mate -{}", (plies + 1) / 2)
+    } else {
+        format!("cp {score}")
+    }
+}
+
+#[inline]
+fn is_tactical_move(board: &Board, mv: Move) -> bool {
+    if mv.promotion.is_some() {
+        return true;
+    }
+    let stm = board.side_to_move();
+    if board.color_on(mv.to) == Some(!stm) {
+        return true;
+    }
+    // En passant: pawn moving diagonally to an empty square.
+    let moved = board.piece_on(mv.from);
+    moved == Some(Piece::Pawn) && mv.from.file() != mv.to.file()
+}
+
+#[inline]
+fn is_quiet_move(board: &Board, mv: Move) -> bool {
+    !is_tactical_move(board, mv)
+}
+
+#[inline]
+fn score_move_impl(
+    board: &Board,
+    mv: Move,
+    tt_move: Option<Move>,
+    killers: &[Move; 2],
+    history: &[[[i32; 64]; 64]; 2],
+) -> i32 {
+    if Some(mv) == tt_move {
+        return 2_000_000;
+    }
+    let stm = board.side_to_move();
+    let moved = match board.piece_on(mv.from) {
+        Some(p) => p,
+        None => return 0,
+    };
+    let victim = board.piece_on(mv.to).filter(|_| board.color_on(mv.to) == Some(!stm));
+    let is_ep = moved == Piece::Pawn && mv.from.file() != mv.to.file() && victim.is_none();
+    let victim_value = if is_ep {
+        MATERIAL[Piece::Pawn as usize]
+    } else {
+        victim.map(|p| MATERIAL[p as usize]).unwrap_or(0)
+    };
+    let promo_value = mv.promotion.map(|p| MATERIAL[p as usize]).unwrap_or(0);
+
+    if victim_value > 0 || mv.promotion.is_some() {
+        let mut score = 1_000_000 + victim_value * 16 - MATERIAL[moved as usize] / 10 + promo_value * 8;
+        if victim_value == 0 {
+            score += 200_000;
+        }
+        return score;
+    }
+    if mv == killers[0] {
+        return 900_000;
+    }
+    if mv == killers[1] {
+        return 890_000;
+    }
+    history[stm as usize][mv.from as usize][mv.to as usize].clamp(-900_000, 800_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_pack_roundtrip() {
+        let mvs = ["e2e4", "e7e5", "e1g1", "a7a8q", "b7b8n", "g1f3"];
+        let mut board = Board::startpos();
+        for uci in &mvs[..1] {
+            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
+            assert_eq!(unpack_move(pack_move(mv)), Some(mv));
+            board.play(mv);
+        }
+        let mv = "e7e5".parse::<Move>().unwrap();
+        assert_eq!(unpack_move(pack_move(mv)), Some(mv));
+        let promo = Move {
+            from: Square::A7,
+            to: Square::A8,
+            promotion: Some(Piece::Queen),
+        };
+        assert_eq!(unpack_move(pack_move(promo)), Some(promo));
+        assert_eq!(unpack_move(0), None);
+    }
+
+    #[test]
+    fn finds_mate_in_one() {
+        let board: Board = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1".parse().unwrap();
+        let mut s = Searcher::new(4);
+        let limits = SearchLimits { depth: Some(4), ..Default::default() };
+        let res = s.search(&board, &[], &limits);
+        assert_eq!(res.best_move.unwrap().to_string(), "a1a8");
+        assert!(res.score > MATE_THRESHOLD);
+    }
+}

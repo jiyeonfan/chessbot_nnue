@@ -1,0 +1,15 @@
+[package]
+name = "trainer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "trainer"
+path = "src/main.rs"
+
+[dependencies]
+engine.workspace = true
+viriformat.workspace = true
+# Pinned to a specific bullet revision; uses the viriformat 2.0.1 loader API.
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", package = "bullet_lib", features = ["cuda"] }

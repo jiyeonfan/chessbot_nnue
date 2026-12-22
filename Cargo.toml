@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/datagen", "crates/trainer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+engine = { path = "crates/engine" }
+cozy-chess = { version = "=0.3.4", features = ["std"] }
+# bullet_lib and viriformat versions are pinned tightly: bullet_lib depends on
+# viriformat 2.0.x for its ViriBinpackLoader, so the whole workspace stays on 2.0.1.
+viriformat = "=2.0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = false

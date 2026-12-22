@@ -1,0 +1,6 @@
+[build]
+rustflags = ["-C", "target-cpu=native"]
+
+[env]
+# bullet's CUDA backend links against cudart/nvrtc/cublas from the CUDA toolkit.
+CUDA_PATH = { value = "/usr", force = false }

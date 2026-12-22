@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# End-to-end self-play gating loop:
+#   datagen (incumbent or PST) -> rolling replay window -> bullet CUDA trainer
+#   -> fastchess SPRT (candidate vs incumbent) -> promote only on H1.
+#
+# Every stage is configurable through environment variables so a quick smoke
+# iteration can run without touching the default replay window / nets.
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:$PATH"
+
+cd "$(dirname "$0")"
+ROOT="$(pwd)"
+
+# ---- Paths -----------------------------------------------------------------
+REPLAY_DIR="${HARNESS_REPLAY_DIR:-$ROOT/data/replay}"
+NETS_DIR="${HARNESS_NETS_DIR:-$ROOT/nets}"
+LOG_DIR="${HARNESS_LOG_DIR:-$ROOT/logs}"
+CHECKPOINT_DIR="${HARNESS_CHECKPOINT_DIR:-$ROOT/checkpoints}"
+STATE_FILE="${HARNESS_STATE_FILE:-$LOG_DIR/harness_state.env}"
+CANDIDATE="$NETS_DIR/candidate.bin"
+INCUMBENT="$NETS_DIR/incumbent.bin"
+ARCHIVE_DIR="$NETS_DIR/archive"
+BOOK="${HARNESS_BOOK:-$ROOT/data/book.epd}"
+ENGINE="$ROOT/target/release/engine"
+DATAGEN="$ROOT/target/release/datagen"
+TRAINER="$ROOT/target/release/trainer"
+FASTCHESS="$ROOT/fastchess"
+
+mkdir -p "$REPLAY_DIR" "$NETS_DIR" "$LOG_DIR" "$ARCHIVE_DIR" "$CHECKPOINT_DIR"
+
+# ---- State -----------------------------------------------------------------
+NEXT_GEN=1
+PROMOTIONS=0
+if [ -f "$STATE_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+  NEXT_GEN="${NEXT_GEN:-1}"
+  PROMOTIONS="${PROMOTIONS:-0}"
+fi
+GEN="${HARNESS_GEN:-$NEXT_GEN}"
+
+# ---- Tunables --------------------------------------------------------------
+SEED="${HARNESS_SEED:-$((1000 + GEN))}"
+DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-6}"
+DATAGEN_GAMES="${HARNESS_GAMES:-600}"
+DATAGEN_NODES="${HARNESS_NODES:-6500}"
+DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
+MAX_SHARDS="${HARNESS_MAX_SHARDS:-24}"
+MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-512}"
+
+TRAIN_THREADS="${HARNESS_TRAIN_THREADS:-4}"
+TRAIN_BUFFER_MB="${HARNESS_TRAIN_BUFFER_MB:-256}"
+TRAIN_BATCH_SIZE="${HARNESS_BATCH_SIZE:-16384}"
+SUPERBATCHES="${HARNESS_SUPERBATCHES:-4}"
+BATCHES_PER_SB="${HARNESS_BATCHES_PER_SB:-}"
+MIN_PLY="${HARNESS_MIN_PLY:-16}"
+LR="${HARNESS_LR:-0.001}"
+WDL="${HARNESS_WDL:-0.75}"
+
+SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-200}"   # rounds * 2 games (colour reversed)
+SPRT_CONCURRENCY="${HARNESS_SPRT_CONCURRENCY:-6}"
+SPRT_NODES="${HARNESS_SPRT_NODES:-5000}"
+SPRT_TC="${HARNESS_SPRT_TC:-10+0.1}"
+SPRT_HASH="${HARNESS_SPRT_HASH:-32}"
+SPRT_ELO0="${HARNESS_SPRT_ELO0:-0}"
+# Tighten once gains slow down: first 3 promotions use [0, 15], afterwards [0, 5].
+if [ -n "${HARNESS_SPRT_ELO1:-}" ]; then
+  SPRT_ELO1="$HARNESS_SPRT_ELO1"
+elif [ "$PROMOTIONS" -ge 3 ]; then
+  SPRT_ELO1=5
+else
+  SPRT_ELO1=15
+fi
+SPRT_ALPHA="${HARNESS_SPRT_ALPHA:-0.05}"
+SPRT_BETA="${HARNESS_SPRT_BETA:-0.05}"
+
+GEN_LOG="$LOG_DIR/gen-${GEN}.log"
+SPRT_LOG="$LOG_DIR/sprt-gen-${GEN}.log"
+SPRT_PGN="$LOG_DIR/sprt-gen-${GEN}.pgn"
+
+log() {
+  printf '[harness gen=%s %s] %s\n' "$GEN" "$(date +%Y-%m-%dT%H:%M:%S)" "$*" | tee -a "$GEN_LOG"
+}
+
+log "starting iteration: promotions=$PROMOTIONS sprt=[$SPRT_ELO0, $SPRT_ELO1] incumbent=$([ -f "$INCUMBENT" ] && echo yes || echo pst)"
+
+# ---- Build (cheap if up to date) ------------------------------------------
+cargo build --release -p engine -p datagen -p trainer >>"$GEN_LOG" 2>&1
+
+# ---- 1. Self-play datagen --------------------------------------------------
+eval_args=()
+if [ -f "$INCUMBENT" ]; then
+  eval_args=(--eval "$INCUMBENT")
+fi
+SHARD_PREFIX="$REPLAY_DIR/gen-${GEN}-seed${SEED}"
+rm -f "${SHARD_PREFIX}.vf" "${SHARD_PREFIX}"-t*.vf
+log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES threads=$DATAGEN_THREADS eval=$([ -f "$INCUMBENT" ] && echo "$INCUMBENT" || echo pst)"
+"$DATAGEN" \
+  --threads "$DATAGEN_THREADS" \
+  --games "$DATAGEN_GAMES" \
+  --nodes "$DATAGEN_NODES" \
+  --hash "$DATAGEN_HASH" \
+  --out "${SHARD_PREFIX}.vf" \
+  --book "$BOOK" \
+  --seed "$SEED" \
+  "${eval_args[@]}" >>"$GEN_LOG" 2>&1
+
+# ---- 2. Rolling replay window ---------------------------------------------
+# Keep at most MAX_SHARDS newest shards and at most MAX_DATA_MB total bytes.
+mapfile -t shards < <(ls -1t "$REPLAY_DIR"/*.vf 2>/dev/null || true)
+total_bytes=0
+kept=0
+for f in "${shards[@]}"; do
+  [ -f "$f" ] || continue
+  size=$(stat -c %s "$f")
+  kept=$((kept + 1))
+  if [ "$kept" -gt "$MAX_SHARDS" ] || [ $((total_bytes + size)) -gt $((MAX_DATA_MB * 1024 * 1024)) ]; then
+    log "replay-window: pruning $(basename "$f") (${size} bytes)"
+    rm -f "$f"
+  else
+    total_bytes=$((total_bytes + size))
+  fi
+done
+shard_count=$(ls -1 "$REPLAY_DIR"/*.vf 2>/dev/null | wc -l)
+log "replay-window: shards=$shard_count bytes=$total_bytes max_shards=$MAX_SHARDS max_mb=$MAX_DATA_MB"
+
+if [ "$shard_count" -eq 0 ]; then
+  log "ERROR: no .vf shards in $REPLAY_DIR"
+  exit 1
+fi
+
+# ---- 3. Train candidate ----------------------------------------------------
+rm -f "$CANDIDATE"
+train_extra=()
+if [ -n "$BATCHES_PER_SB" ]; then
+  train_extra=(--batches-per-superbatch "$BATCHES_PER_SB")
+fi
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS"
+"$TRAINER" \
+  --data "$REPLAY_DIR" \
+  --out "$CANDIDATE" \
+  --superbatches "$SUPERBATCHES" \
+  --batch-size "$TRAIN_BATCH_SIZE" \
+  --threads "$TRAIN_THREADS" \
+  --buffer-mb "$TRAIN_BUFFER_MB" \
+  --checkpoints "$CHECKPOINT_DIR" \
+  --net-id "g${GEN}" \
+  --seed "$SEED" \
+  --min-ply "$MIN_PLY" \
+  --lr "$LR" \
+  --wdl "$WDL" \
+  "${train_extra[@]}" >>"$GEN_LOG" 2>&1
+
+if [ ! -s "$CANDIDATE" ]; then
+  log "ERROR: trainer did not produce $CANDIDATE"
+  exit 1
+fi
+cand_sha=$(sha256sum "$CANDIDATE" | awk '{print $1}')
+log "train: exported $CANDIDATE sha256=$cand_sha size=$(stat -c %s "$CANDIDATE")"
+
+# Parity gate: engine quantized inference must match bullet's trainer eval.
+CKPT_DIR="$CHECKPOINT_DIR/g${GEN}-${SUPERBATCHES}"
+log "parity: checking $CANDIDATE against $CKPT_DIR"
+"$TRAINER" parity "$CKPT_DIR" --net "$CANDIDATE" >>"$GEN_LOG" 2>&1
+
+# ---- 4. SPRT match: candidate vs incumbent (or PST for gen 1) -------------
+if [ -f "$INCUMBENT" ]; then
+  incumbent_opt=(option.EvalFile="$INCUMBENT")
+  incumbent_name="incumbent"
+else
+  incumbent_opt=()
+  incumbent_name="pst"
+fi
+
+log "sprt: candidate vs $incumbent_name rounds=$SPRT_ROUNDS nodes=$SPRT_NODES concurrency=$SPRT_CONCURRENCY bounds=[$SPRT_ELO0,$SPRT_ELO1] alpha=$SPRT_ALPHA beta=$SPRT_BETA"
+set +e
+"$FASTCHESS" \
+  -engine cmd="$ENGINE" name=candidate option.Hash="$SPRT_HASH" option.EvalFile="$CANDIDATE" \
+  -engine cmd="$ENGINE" name="$incumbent_name" option.Hash="$SPRT_HASH" "${incumbent_opt[@]}" \
+  -each proto=uci tc="$SPRT_TC" nodes="$SPRT_NODES" \
+  -rounds "$SPRT_ROUNDS" -games 2 -concurrency "$SPRT_CONCURRENCY" \
+  -openings file="$BOOK" format=epd order=random \
+  -sprt elo0="$SPRT_ELO0" elo1="$SPRT_ELO1" alpha="$SPRT_ALPHA" beta="$SPRT_BETA" \
+  -srand "$SEED" -maxmoves 300 -recover -pgnout file="$SPRT_PGN" \
+  2>&1 | tee "$SPRT_LOG" | tail -30
+fc_status=${PIPESTATUS[0]}
+set -e
+if [ "$fc_status" -ne 0 ]; then
+  log "ERROR: fastchess exited with status $fc_status"
+  exit 1
+fi
+
+# ---- 5. Promote only on SPRT H1 -------------------------------------------
+if grep -q "H1 was accepted" "$SPRT_LOG"; then
+  if [ -f "$INCUMBENT" ]; then
+    archive="$ARCHIVE_DIR/incumbent-gen${GEN}-$(date +%Y%m%d-%H%M%S).bin"
+    cp "$INCUMBENT" "$archive"
+    log "promote: archived previous incumbent -> $archive"
+  fi
+  cp "$CANDIDATE" "$INCUMBENT"
+  cp "$CANDIDATE" "$ARCHIVE_DIR/incumbent-gen${GEN}.bin"
+  PROMOTIONS=$((PROMOTIONS + 1))
+  log "promote: H1 accepted, candidate -> $INCUMBENT (sha256=$cand_sha), total promotions=$PROMOTIONS"
+else
+  if grep -q "H0 was accepted" "$SPRT_LOG"; then
+    log "reject: SPRT H0 accepted; candidate discarded"
+  else
+    log "reject: SPRT did not reach H1 within cap; candidate discarded"
+  fi
+  rm -f "$CANDIDATE"
+fi
+
+# ---- 6. Persist generation state ------------------------------------------
+NEXT_GEN=$((GEN + 1))
+cat >"$STATE_FILE" <<EOF
+NEXT_GEN=$NEXT_GEN
+PROMOTIONS=$PROMOTIONS
+LAST_GEN=$GEN
+EOF
+log "done: next_gen=$NEXT_GEN promotions=$PROMOTIONS"

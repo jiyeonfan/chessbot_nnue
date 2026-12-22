@@ -1,0 +1,706 @@
+//! Multithreaded self-play data generation directly through the engine library.
+//!
+//! Games are written as viriformat (`.vf`) records by thread-local `BufWriter`s
+//! into per-thread shard files, avoiding any locking in the generation loop.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use engine::cozy_chess::{self, Board, Color, Move, Piece, Rank, Square};
+use engine::nnue::Network;
+use engine::search::{Searcher, SearchLimits};
+use viriformat::chess::board::{Board as VBoard, DrawType, GameOutcome, WinType};
+use viriformat::chess::chessmove::{Move as VMove, MoveFlags};
+use viriformat::chess::piece::PieceType as VPieceType;
+use viriformat::chess::types::Square as VSquare;
+use viriformat::dataformat::Game;
+
+#[derive(Clone)]
+struct Config {
+    threads: usize,
+    games: u64,
+    nodes: u64,
+    out: String,
+    book: String,
+    seed: u64,
+    hash_mb: usize,
+    eval: Option<String>,
+    max_plies: usize,
+    win_adj: i32,
+    draw_adj: i32,
+    quiet: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            threads: 6,
+            games: 100,
+            nodes: 6500,
+            out: "data/selfplay.vf".to_string(),
+            book: "data/book.epd".to_string(),
+            seed: 1,
+            hash_mb: 16,
+            eval: None,
+            max_plies: 400,
+            win_adj: 2000,
+            draw_adj: 8,
+            quiet: false,
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        "datagen - self-play viriformat (.vf) generator\n\
+         \n\
+         Options:\n\
+           --threads N      worker threads (default 6)\n\
+           --games N        total games to generate (default 100)\n\
+           --nodes N        centre of per-move soft node limit, sampled +-25% (default 6500)\n\
+           --out PATH       output shard path/prefix (default data/selfplay.vf)\n\
+           --book PATH      EPD opening book (default data/book.epd)\n\
+           --seed N         RNG seed (default 1)\n\
+           --hash MB        transposition table per thread in MiB (default 16)\n\
+           --eval PATH      optional NNUE quantised .bin (default: handcrafted eval)\n\
+           --max-plies N    adjudicate as draw after N plies (default 400)\n\
+           --win-adj CP     early win adjudication threshold (default 2000)\n\
+           --draw-adj CP    early draw adjudication threshold (default 8)\n\
+           --quiet          suppress progress output\n\
+           --help"
+    );
+}
+
+fn parse_args() -> Config {
+    let mut cfg = Config::default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut next = || -> String {
+            i += 1;
+            args.get(i).cloned().unwrap_or_else(|| {
+                eprintln!("missing value for {arg}");
+                std::process::exit(2);
+            })
+        };
+        match arg {
+            "--threads" => cfg.threads = next().parse().unwrap_or(6).max(1),
+            "--games" => cfg.games = next().parse().unwrap_or(100),
+            "--nodes" => cfg.nodes = next().parse().unwrap_or(6500).max(16),
+            "--out" => cfg.out = next(),
+            "--book" => cfg.book = next(),
+            "--seed" => cfg.seed = next().parse().unwrap_or(1),
+            "--hash" => cfg.hash_mb = next().parse().unwrap_or(16).max(1),
+            "--eval" => cfg.eval = Some(next()),
+            "--max-plies" => cfg.max_plies = next().parse().unwrap_or(400).max(4),
+            "--win-adj" => cfg.win_adj = next().parse().unwrap_or(2000),
+            "--draw-adj" => cfg.draw_adj = next().parse().unwrap_or(8),
+            "--quiet" => cfg.quiet = true,
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                usage();
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    cfg
+}
+
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03,
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn range(&mut self, n: u64) -> u64 {
+        if n <= 1 {
+            return 0;
+        }
+        self.next_u64() % n
+    }
+}
+
+fn parse_book_line(line: &str) -> Option<Board> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let mut hmvc = "0";
+    let mut fmvn = "1";
+    // Plain FEN with 6 fields.
+    if tokens.len() >= 6 && tokens[4].parse::<u32>().is_ok() && tokens[5].parse::<u32>().is_ok() {
+        hmvc = tokens[4];
+        fmvn = tokens[5];
+    } else {
+        // EPD operations: look for hmvc / fmvn operands.
+        let mut k = 4;
+        while k + 1 < tokens.len() {
+            match tokens[k] {
+                "hmvc" => {
+                    let value = tokens[k + 1].trim_end_matches(';');
+                    if value.parse::<u32>().is_ok() {
+                        hmvc = value;
+                    }
+                }
+                "fmvn" => {
+                    let value = tokens[k + 1].trim_end_matches(';');
+                    if value.parse::<u32>().is_ok() {
+                        fmvn = value;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    let fen = format!("{} {} {} {} {} {}", tokens[0], tokens[1], tokens[2], tokens[3], hmvc, fmvn);
+    fen.parse::<Board>().ok()
+}
+
+fn load_book(path: &str) -> Vec<Board> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("warning: could not open opening book '{path}': {e}; using startpos");
+            return vec![Board::startpos()];
+        }
+    };
+    let reader = BufReader::new(file);
+    let mut positions = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(b) = parse_book_line(&line) {
+            positions.push(b);
+        }
+    }
+    if positions.is_empty() {
+        eprintln!("warning: opening book '{path}' contained no valid positions; using startpos");
+        positions.push(Board::startpos());
+    }
+    positions
+}
+
+/// Converts a cozy-chess move (castling encoded as king-captures-rook) into
+/// viriformat's move encoding.
+fn to_viri_move(board: &Board, mv: Move) -> VMove {
+    let from = VSquare::new(mv.from as u8).expect("valid square");
+    let to = VSquare::new(mv.to as u8).expect("valid square");
+    if let Some(promo) = mv.promotion {
+        let pt = match promo {
+            Piece::Knight => VPieceType::Knight,
+            Piece::Bishop => VPieceType::Bishop,
+            Piece::Rook => VPieceType::Rook,
+            Piece::Queen => VPieceType::Queen,
+            _ => unreachable!("invalid promotion piece"),
+        };
+        return VMove::new_with_promo(from, to, pt);
+    }
+    let us = board.side_to_move();
+    if board.color_on(mv.to) == Some(us) {
+        // cozy encodes castling as king capturing own rook; viriformat marks it with Castle flag.
+        return VMove::new_with_flags(from, to, MoveFlags::Castle);
+    }
+    let moved = board.piece_on(mv.from);
+    if moved == Some(Piece::Pawn)
+        && mv.from.file() != mv.to.file()
+        && board.color_on(mv.to).is_none()
+    {
+        return VMove::new_with_flags(from, to, MoveFlags::EnPassant);
+    }
+    VMove::new(from, to)
+}
+
+/// Builds a standard (non-Shredder) FEN from a cozy-chess board. cozy's
+/// `Display` only prints the piece placement unless the alternate flag is
+/// used, and the alternate form uses Shredder-FEN castling letters that
+/// viriformat's parser rejects unless chess960 mode is enabled.
+fn board_to_fen(board: &Board) -> String {
+    let placement = format!("{board}");
+    let stm = if board.side_to_move() == Color::White { 'w' } else { 'b' };
+    let mut castle = String::new();
+    for color in [Color::White, Color::Black] {
+        let rights = board.castle_rights(color);
+        let (short, long) = if color == Color::White { ('K', 'Q') } else { ('k', 'q') };
+        if rights.short.is_some() {
+            castle.push(short);
+        }
+        if rights.long.is_some() {
+            castle.push(long);
+        }
+    }
+    if castle.is_empty() {
+        castle.push('-');
+    }
+    let ep = match board.en_passant() {
+        Some(file) => {
+            let rank = Rank::Third.relative_to(!board.side_to_move());
+            Square::new(file, rank).to_string()
+        }
+        None => "-".to_string(),
+    };
+    format!(
+        "{placement} {stm} {castle} {ep} {} {}",
+        board.halfmove_clock(),
+        board.fullmove_number()
+    )
+}
+
+fn to_viri_board(board: &Board) -> VBoard {
+    let fen = board_to_fen(board);
+    let mut vb = VBoard::new();
+    vb.set_from_fen(&fen)
+        .unwrap_or_else(|e| panic!("failed to convert board FEN '{fen}': {e}"));
+    vb
+}
+
+#[derive(Default)]
+struct Stats {
+    games: u64,
+    positions: u64,
+    white_wins: u64,
+    black_wins: u64,
+    draws: u64,
+    nodes: u64,
+}
+
+fn is_insufficient_material(board: &Board) -> bool {
+    if !board.pieces(Piece::Pawn).is_empty()
+        || !board.pieces(Piece::Rook).is_empty()
+        || !board.pieces(Piece::Queen).is_empty()
+    {
+        return false;
+    }
+    let knights = board.pieces(Piece::Knight).len();
+    let bishops = board.pieces(Piece::Bishop).len();
+    if knights + bishops <= 1 {
+        return true;
+    }
+    if knights == 0 && bishops == 2 {
+        let mut it = board.pieces(Piece::Bishop).iter();
+        let a = it.next().unwrap() as usize;
+        let b = it.next().unwrap() as usize;
+        if ((a ^ (a >> 3)) & 1) == ((b ^ (b >> 3)) & 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn legal_move_at(board: &Board, index: usize) -> Option<Move> {
+    let mut moves = [Move { from: Square::A1, to: Square::A1, promotion: None }; 256];
+    let mut count = 0usize;
+    board.generate_moves(|pm| {
+        for mv in pm {
+            if count < moves.len() {
+                moves[count] = mv;
+                count += 1;
+            }
+        }
+        false
+    });
+    if count == 0 {
+        None
+    } else {
+        Some(moves[index % count])
+    }
+}
+
+fn make_viri_game(board: &Board, moves: &[(VMove, i16)], outcome: GameOutcome) -> Game {
+    let vboard = to_viri_board(board);
+    let mut game = Game::new(&vboard);
+    for &(mv, eval) in moves {
+        game.add_move(mv, eval);
+    }
+    game.set_outcome(outcome);
+    game
+}
+
+fn play_game(
+    searcher: &mut Searcher,
+    book: &[Board],
+    rng: &mut Rng,
+    cfg: &Config,
+) -> (Game, Stats) {
+    // Pick a book position and play 2-3 random legal opening plies for diversity.
+    let start = book[(rng.range(book.len() as u64)) as usize].clone();
+    let mut board = start;
+    let mut history: Vec<u64> = Vec::with_capacity(cfg.max_plies + 16);
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    counts.insert(board.hash(), 1);
+
+    let random_plies = 2 + rng.range(2) as usize;
+    for _ in 0..random_plies {
+        let Some(mv) = legal_move_at(&board, rng.next_u64() as usize) else {
+            break;
+        };
+        history.push(board.hash());
+        board.play_unchecked(mv);
+        if board.status() != cozy_chess::GameStatus::Ongoing {
+            break;
+        }
+        *counts.entry(board.hash()).or_insert(0) += 1;
+    }
+
+    if board.status() != cozy_chess::GameStatus::Ongoing || is_insufficient_material(&board) {
+        // Degenerate opening result: return an empty draw game (no moves).
+        let game = make_viri_game(&board, &[], GameOutcome::Draw(DrawType::Adjudication));
+        return (game, Stats { games: 1, draws: 1, ..Default::default() });
+    }
+
+    let initial_board = board.clone();
+    let mut moves: Vec<(VMove, i16)> = Vec::with_capacity(cfg.max_plies);
+    let mut nodes_used = 0u64;
+    let mut white_eval_streak = 0i32;
+    let mut black_eval_streak = 0i32;
+    let mut draw_streak = 0i32;
+    let mut outcome: Option<GameOutcome> = None;
+
+    for _ply in 0..cfg.max_plies {
+        let lo = (cfg.nodes * 3 / 4).max(8);
+        let hi = (cfg.nodes * 5 / 4).max(lo);
+        let soft = lo + rng.range(hi - lo + 1);
+        let limits = SearchLimits {
+            soft_nodes: Some(soft),
+            nodes: Some(soft.saturating_mul(3)),
+            ..Default::default()
+        };
+        searcher.reset_stop();
+        let res = searcher.search(&board, &history, &limits);
+        nodes_used += res.nodes;
+        let Some(best) = res.best_move else {
+            // No legal move at our own turn; shouldn't happen because status is checked,
+            // but adjudicate defensively.
+            outcome = Some(GameOutcome::Draw(DrawType::Stalemate));
+            break;
+        };
+
+        let stm = board.side_to_move();
+        let score_stm = res.score;
+        let score_white = if stm == Color::Black { -score_stm } else { score_stm };
+        let eval_clamped = score_white.clamp(-30_000, 30_000) as i16;
+        moves.push((to_viri_move(&board, best), eval_clamped));
+
+        let mate_found = score_stm.abs() > 29_000;
+        let forced_winner_white = score_stm > 0 && stm == Color::White
+            || score_stm < 0 && stm == Color::Black;
+
+        history.push(board.hash());
+        board.play_unchecked(best);
+        let key = board.hash();
+        let count = counts.entry(key).or_insert(0);
+        *count += 1;
+
+        // Position-level termination: checkmate, stalemate, 50-move rule.
+        match board.status() {
+            cozy_chess::GameStatus::Won => {
+                let white_wins = board.side_to_move() == Color::Black;
+                outcome = Some(if white_wins {
+                    GameOutcome::WhiteWin(WinType::Mate)
+                } else {
+                    GameOutcome::BlackWin(WinType::Mate)
+                });
+                break;
+            }
+            cozy_chess::GameStatus::Drawn => {
+                outcome = Some(GameOutcome::Draw(DrawType::FiftyMoves));
+                break;
+            }
+            cozy_chess::GameStatus::Ongoing => {}
+        }
+        if is_insufficient_material(&board) {
+            outcome = Some(GameOutcome::Draw(DrawType::InsufficientMaterial));
+            break;
+        }
+        if *count >= 3 {
+            outcome = Some(GameOutcome::Draw(DrawType::Repetition));
+            break;
+        }
+
+        // Early adjudication.
+        if mate_found {
+            outcome = Some(if forced_winner_white {
+                GameOutcome::WhiteWin(WinType::Adjudication)
+            } else {
+                GameOutcome::BlackWin(WinType::Adjudication)
+            });
+            break;
+        }
+        if score_white >= cfg.win_adj {
+            white_eval_streak += 1;
+            black_eval_streak = 0;
+            if white_eval_streak >= 6 {
+                outcome = Some(GameOutcome::WhiteWin(WinType::Adjudication));
+                break;
+            }
+        } else if score_white <= -cfg.win_adj {
+            black_eval_streak += 1;
+            white_eval_streak = 0;
+            if black_eval_streak >= 6 {
+                outcome = Some(GameOutcome::BlackWin(WinType::Adjudication));
+                break;
+            }
+        } else {
+            white_eval_streak = 0;
+            black_eval_streak = 0;
+        }
+        if score_white.abs() <= cfg.draw_adj {
+            draw_streak += 1;
+            if draw_streak >= 40 {
+                outcome = Some(GameOutcome::Draw(DrawType::Adjudication));
+                break;
+            }
+        } else {
+            draw_streak = 0;
+        }
+    }
+
+    let outcome = outcome.unwrap_or(GameOutcome::Draw(DrawType::Adjudication));
+    let mut stats = Stats {
+        games: 1,
+        positions: moves.len() as u64,
+        nodes: nodes_used,
+        ..Default::default()
+    };
+    match outcome {
+        GameOutcome::WhiteWin(_) => stats.white_wins = 1,
+        GameOutcome::BlackWin(_) => stats.black_wins = 1,
+        _ => stats.draws = 1,
+    }
+    let game = make_viri_game(&initial_board, &moves, outcome);
+    (game, stats)
+}
+
+fn shard_paths(cfg: &Config) -> Vec<String> {
+    if cfg.threads == 1 {
+        vec![cfg.out.clone()]
+    } else {
+        let stem = cfg.out.strip_suffix(".vf").unwrap_or(&cfg.out);
+        (0..cfg.threads).map(|i| format!("{stem}-t{i}.vf")).collect()
+    }
+}
+
+fn main() {
+    let cfg = parse_args();
+    let book = Arc::new(load_book(&cfg.book));
+    let network = match &cfg.eval {
+        Some(path) => match Network::from_file(path) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("error loading EvalFile '{path}': {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
+    let paths = shard_paths(&cfg);
+    for p in &paths {
+        if let Some(parent) = Path::new(p).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+    }
+
+    if !cfg.quiet {
+        println!(
+            "datagen: threads={} games={} soft_nodes={}..{} out={} book={} positions={} eval={}",
+            cfg.threads,
+            cfg.games,
+            cfg.nodes * 3 / 4,
+            cfg.nodes * 5 / 4,
+            cfg.out,
+            cfg.book,
+            book.len(),
+            cfg.eval.as_deref().unwrap_or("handcrafted")
+        );
+    }
+
+    let start_all = Instant::now();
+    let mut handles = Vec::new();
+    for tid in 0..cfg.threads {
+        let cfg_t = cfg.clone();
+        let book_t = Arc::clone(&book);
+        let net_t = network.clone();
+        let path = paths[tid].clone();
+        let seed_t = cfg.seed.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        handles.push(thread::spawn(move || -> (Stats, u64) {
+            let t0 = Instant::now();
+            let file = File::create(&path).unwrap_or_else(|e| panic!("cannot create '{path}': {e}"));
+            let mut writer = BufWriter::with_capacity(1 << 20, file);
+            let mut rng = Rng::new(seed_t);
+            let mut searcher = Searcher::new(cfg_t.hash_mb);
+            searcher.set_network(net_t);
+            searcher.print_info = false;
+            let mut stats = Stats::default();
+            // Interleaved distribution: thread `tid` plays games tid, tid+T, ...
+            let mut game_idx = tid as u64;
+            while game_idx < cfg_t.games {
+                let (game, gstats) = play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
+                game
+                    .serialise_into(&mut writer)
+                    .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
+                // Flush completed games so shards stay valid on interruption.
+                writer.flush().ok();
+                stats.games += gstats.games;
+                stats.positions += gstats.positions;
+                stats.white_wins += gstats.white_wins;
+                stats.black_wins += gstats.black_wins;
+                stats.draws += gstats.draws;
+                stats.nodes += gstats.nodes;
+                game_idx += cfg_t.threads as u64;
+            }
+            let ms = t0.elapsed().as_millis() as u64;
+            if !cfg_t.quiet {
+                let pps = if ms > 0 { stats.positions * 1000 / ms } else { 0 };
+                println!(
+                    "thread {tid}: games={} positions={} nodes={} time={}ms pos/s={} w/d/l={}/{}/{} shard={}",
+                    stats.games,
+                    stats.positions,
+                    stats.nodes,
+                    ms,
+                    pps,
+                    stats.white_wins,
+                    stats.draws,
+                    stats.black_wins,
+                    path
+                );
+            }
+            (stats, ms)
+        }));
+    }
+
+    let mut total = Stats::default();
+    let mut max_ms = 0u64;
+    for h in handles {
+        match h.join() {
+            Ok((s, ms)) => {
+                total.games += s.games;
+                total.positions += s.positions;
+                total.nodes += s.nodes;
+                total.white_wins += s.white_wins;
+                total.black_wins += s.black_wins;
+                total.draws += s.draws;
+                max_ms = max_ms.max(ms);
+            }
+            Err(_) => {
+                eprintln!("a datagen worker panicked");
+                std::process::exit(1);
+            }
+        }
+    }
+    let elapsed_ms = start_all.elapsed().as_millis().max(1) as u64;
+    let pos_per_sec = total.positions * 1000 / elapsed_ms;
+    let games_per_sec_x1000 = total.games * 1_000_000 / elapsed_ms;
+    if !cfg.quiet {
+        println!(
+            "TOTAL threads={} games={} positions={} nodes={} time={}ms pos/s={} games/s={}.{:03} w/d/l={}/{}/{} (slowest_thread={}ms)",
+            cfg.threads,
+            total.games,
+            total.positions,
+            total.nodes,
+            elapsed_ms,
+            pos_per_sec,
+            games_per_sec_x1000 / 1000,
+            games_per_sec_x1000 % 1000,
+            total.white_wins,
+            total.draws,
+            total.black_wins,
+            max_ms
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_conversion_roundtrips_castling_and_promotion() {
+        // Castling: cozy encodes king-captures-rook; viriformat expects Castle flag.
+        let b: Board = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1".parse().unwrap();
+        let mv = cozy_chess::util::parse_uci_move(&b, "e1g1").unwrap();
+        let vm = to_viri_move(&b, mv);
+        assert!(vm.is_castle());
+        assert_eq!(vm.from().index() as u8, Square::E1 as u8);
+        assert_eq!(vm.to().index() as u8, Square::H1 as u8);
+
+        // Promotion.
+        let b: Board = "8/P7/8/8/8/8/8/k6K w - - 0 1".parse().unwrap();
+        let mv = cozy_chess::util::parse_uci_move(&b, "a7a8q").unwrap();
+        let vm = to_viri_move(&b, mv);
+        assert!(vm.is_promo());
+        assert_eq!(vm.promotion_type(), Some(VPieceType::Queen));
+
+        // En passant.
+        let b: Board = "8/8/8/3pP3/8/8/8/k6K w - d6 0 1".parse().unwrap();
+        let mv = cozy_chess::util::parse_uci_move(&b, "e5d6").unwrap();
+        let vm = to_viri_move(&b, mv);
+        assert!(vm.is_ep());
+    }
+
+    #[test]
+    fn viriformat_game_roundtrip_and_legality() {
+        let mut board = Board::startpos();
+        let mut moves = Vec::new();
+        // 1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# (mate)
+        for uci in ["e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g8f6", "h5f7"] {
+            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
+            moves.push((to_viri_move(&board, mv), 25i16));
+            board.play_unchecked(mv);
+        }
+        assert_eq!(board.status(), cozy_chess::GameStatus::Won);
+        let game = make_viri_game(&Board::startpos(), &moves, GameOutcome::WhiteWin(WinType::Mate));
+        let mut bytes = Vec::new();
+        game.serialise_into(&mut bytes).unwrap();
+        let decoded = Game::deserialise_from(&mut std::io::Cursor::new(&bytes), Vec::new()).unwrap();
+        assert_eq!(decoded, game);
+        assert_eq!(decoded.len(), 7);
+        // Unpacking and stepping through the game must not panic in debug builds.
+        let (mut vb, _, wdl, _) = decoded.initial_position.unpack();
+        assert_eq!(wdl, 2);
+        for mv in decoded.moves() {
+            assert!(vb.legal_moves().contains(&mv), "move {mv:?} not legal");
+            vb.make_move_simple(mv);
+        }
+    }
+
+    #[test]
+    fn epd_parser_handles_ops() {
+        let b = parse_book_line("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - bm e4; id \"start\";").unwrap();
+        assert_eq!(b, Board::startpos());
+        let b = parse_book_line("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - hmvc 4; fmvn 3;").unwrap();
+        assert_eq!(b.halfmove_clock(), 4);
+        assert_eq!(b.fullmove_number(), 3);
+    }
+}
