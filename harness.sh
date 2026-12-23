@@ -47,6 +47,7 @@ DATAGEN_NODES="${HARNESS_NODES:-6500}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
 MAX_SHARDS="${HARNESS_MAX_SHARDS:-24}"
 MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-512}"
+HIDDEN_SIZE=128
 
 TRAIN_THREADS="${HARNESS_TRAIN_THREADS:-4}"
 TRAIN_BUFFER_MB="${HARNESS_TRAIN_BUFFER_MB:-256}"
@@ -122,7 +123,15 @@ for f in "${shards[@]}"; do
   fi
 done
 shard_count=$(ls -1 "$REPLAY_DIR"/*.vf 2>/dev/null | wc -l)
-log "replay-window: shards=$shard_count bytes=$total_bytes max_shards=$MAX_SHARDS max_mb=$MAX_DATA_MB"
+# .vf shards are ~4.3 bytes per recorded position (32-byte game header + 4-byte pairs).
+est_positions=$((total_bytes * 10 / 43))
+threshold_positions=$((HIDDEN_SIZE * 1000000))
+log "replay-window: shards=$shard_count bytes=$total_bytes est_positions=$est_positions positions_per_neuron=$((est_positions / HIDDEN_SIZE)) max_shards=$MAX_SHARDS max_mb=$MAX_DATA_MB"
+if [ "$est_positions" -ge "$threshold_positions" ]; then
+  log "scale: replay meets 1M positions/neuron at hidden=$HIDDEN_SIZE ($threshold_positions positions); ready to scale hidden layer"
+else
+  log "scale: hidden=$HIDDEN_SIZE scaling deferred (need $threshold_positions positions for 1M/neuron, have $est_positions)"
+fi
 
 if [ "$shard_count" -eq 0 ]; then
   log "ERROR: no .vf shards in $REPLAY_DIR"

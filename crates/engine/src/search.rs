@@ -294,7 +294,7 @@ impl Searcher {
                 }
                 let mv = self.move_buf[0][i];
                 self.make_move(0, mv);
-                let score = -self.negamax(depth as i32 - 1, -INF, -alpha, 1);
+                let score = -self.negamax(depth as i32 - 1, -INF, -alpha, 1, true);
                 self.unmake_move(0);
                 if self.aborted {
                     break;
@@ -431,7 +431,7 @@ impl Searcher {
         if let Some(net) = self.net.as_deref() {
             let stm = self.board.side_to_move() as usize;
             let acc = &self.acc_stack[ply];
-            net.evaluate(&acc[stm], &acc[1 - stm])
+            net.evaluate(&self.board, &acc[stm], &acc[1 - stm])
         } else {
             eval::evaluate(&self.board)
         }
@@ -542,7 +542,22 @@ impl Searcher {
         self.board = self.board_stack[ply].clone();
     }
 
-    fn negamax(&mut self, depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    #[inline]
+    fn has_non_pawn_material(&self, color: Color) -> bool {
+        !self.board.colored_pieces(color, Piece::Knight).is_empty()
+            || !self.board.colored_pieces(color, Piece::Bishop).is_empty()
+            || !self.board.colored_pieces(color, Piece::Rook).is_empty()
+            || !self.board.colored_pieces(color, Piece::Queen).is_empty()
+    }
+
+    fn negamax(
+        &mut self,
+        mut depth: i32,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        allow_null: bool,
+    ) -> i32 {
         self.nodes += 1;
         if self.check_stop() {
             return 0;
@@ -559,9 +574,15 @@ impl Searcher {
 
         let key = self.board.hash();
         let tt_move = self.tt.probe(key, ply).and_then(|p| unpack_move(p.mv));
+        let in_check = !self.board.checkers().is_empty();
 
         if depth <= 0 {
             return self.qsearch(alpha, beta, ply, tt_move);
+        }
+
+        // Check extension: search a full ply deeper when in check.
+        if in_check {
+            depth = (depth + 1).min(MAX_PLY as i32 - 2);
         }
 
         if let Some(probe) = self.tt.probe(key, ply) {
@@ -571,6 +592,41 @@ impl Searcher {
                     BOUND_LOWER if probe.score >= beta => return probe.score,
                     BOUND_UPPER if probe.score <= alpha => return probe.score,
                     _ => {}
+                }
+            }
+        }
+
+        // Reverse futility pruning (static null move): if a shallow search is
+        // already well above beta, trust the static eval instead of searching.
+        if !in_check && depth <= 4 && beta.abs() < MATE_THRESHOLD {
+            let static_eval = self.evaluate(ply);
+            if static_eval - 120 * depth >= beta {
+                return static_eval;
+            }
+        }
+
+        // Null move pruning: give the opponent a free move in non-check nodes;
+        // if we still beat beta the position is likely a cutoff.
+        if allow_null
+            && !in_check
+            && depth >= 3
+            && beta.abs() < MATE_THRESHOLD
+            && self.board.halfmove_clock() < 90
+            && self.has_non_pawn_material(self.board.side_to_move())
+        {
+            if let Some(null_board) = self.board.null_move() {
+                self.board_stack[ply] = self.board.clone();
+                self.acc_stack[ply + 1] = self.acc_stack[ply];
+                self.board = null_board;
+                self.key_stack[ply + 1] = self.board.hash();
+                let r = 2 + depth / 6;
+                let score = -self.negamax(depth - 1 - r, -beta, -beta + 1, ply + 1, false);
+                self.unmake_move(ply);
+                if self.aborted {
+                    return 0;
+                }
+                if score >= beta {
+                    return if score > MATE_THRESHOLD { beta } else { score };
                 }
             }
         }
@@ -603,6 +659,7 @@ impl Searcher {
         let mut best_score = -INF;
         let mut best_move = NULL_MOVE;
         let stm = self.board.side_to_move() as usize;
+        let mut moves_tried = 0usize;
 
         for i in 0..count {
             // Selection sort: bring the highest-scoring remaining move forward.
@@ -620,12 +677,30 @@ impl Searcher {
             let mv = self.move_buf[ply][i];
             let quiet = is_quiet_move(&self.board, mv);
 
+            // Late move reductions: search late quiet moves one (or two) plies
+            // shallower and re-search at full depth if they beat alpha.
+            let mut reduction = 0i32;
+            if depth >= 3 && moves_tried >= 3 && quiet && !in_check {
+                reduction = 1;
+                if depth >= 6 && moves_tried >= 6 {
+                    reduction = 2;
+                }
+            }
+
             self.make_move(ply, mv);
-            let score = -self.negamax(depth - 1, -beta, -alpha, ply + 1);
+            let mut score = -self.negamax(depth - 1 - reduction, -beta, -alpha, ply + 1, true);
+            if self.aborted {
+                self.unmake_move(ply);
+                return 0;
+            }
+            if reduction > 0 && score > alpha {
+                score = -self.negamax(depth - 1, -beta, -alpha, ply + 1, true);
+            }
             self.unmake_move(ply);
             if self.aborted {
                 return 0;
             }
+            moves_tried += 1;
 
             if score > best_score {
                 best_score = score;
