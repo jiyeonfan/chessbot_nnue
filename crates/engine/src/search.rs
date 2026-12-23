@@ -104,6 +104,8 @@ pub struct Searcher {
     soft_deadline: Option<Instant>,
     node_limit: Option<u64>,
     soft_nodes: Option<u64>,
+    #[cfg(test)]
+    verify_eval: bool,
 }
 
 impl Searcher {
@@ -139,6 +141,8 @@ impl Searcher {
             soft_deadline: None,
             node_limit: None,
             soft_nodes: None,
+            #[cfg(test)]
+            verify_eval: false,
         }
     }
 
@@ -431,7 +435,17 @@ impl Searcher {
         if let Some(net) = self.net.as_deref() {
             let stm = self.board.side_to_move() as usize;
             let acc = &self.acc_stack[ply];
-            net.evaluate(&self.board, &acc[stm], &acc[1 - stm])
+            let value = net.evaluate(&self.board, &acc[stm], &acc[1 - stm]);
+            #[cfg(test)]
+            if self.verify_eval {
+                let reference = crate::nnue::reference_eval(net, &self.board);
+                assert_eq!(
+                    value, reference,
+                    "incremental eval mismatch at ply {ply} in {}",
+                    self.board
+                );
+            }
+            value
         } else {
             eval::evaluate(&self.board)
         }
@@ -937,6 +951,74 @@ mod tests {
         };
         assert_eq!(unpack_move(pack_move(promo)), Some(promo));
         assert_eq!(unpack_move(0), None);
+    }
+
+    #[test]
+    fn search_accumulators_match_reference() {
+        use crate::nnue::{reference_eval, tests::synthetic_network};
+
+        let net = Arc::new(synthetic_network(12345));
+        let mut s = Searcher::new(4);
+        s.set_network(Some(Arc::clone(&net)));
+
+        // Exercises castling, captures, en passant, and promotion lines.
+        let lines: [(&str, &[&str]); 4] = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "d7d6", "d2d3", "c8g4", "e8g8"],
+            ),
+            (
+                "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+                &["e5f6"],
+            ),
+            ("8/P6k/8/8/8/8/8/K7 w - - 0 1", &["a7a8q"]),
+            ("1r5k/P7/8/8/8/8/8/K7 w - - 0 1", &["a7b8n"]),
+        ];
+
+        for (fen, line) in lines {
+            s.board = fen.parse().unwrap();
+            s.acc_stack[0] = [Accumulator::default(); 2];
+            net.init_accumulators(&s.board, &mut s.acc_stack[0]);
+            for uci in line {
+                let mv = cozy_chess::util::parse_uci_move(&s.board, uci).unwrap();
+                let parent = s.board.clone();
+                s.update_accumulators(0, &parent, mv);
+                s.board.play_unchecked(mv);
+                s.acc_stack[0] = s.acc_stack[1];
+                let stm = s.board.side_to_move() as usize;
+                let incremental = net.evaluate(&s.board, &s.acc_stack[0][stm], &s.acc_stack[0][1 - stm]);
+                let reference = reference_eval(&net, &s.board);
+                assert_eq!(incremental, reference, "after {uci} in {fen}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_eval_matches_reference_at_every_node() {
+        use crate::nnue::tests::synthetic_network;
+
+        let net = Arc::new(synthetic_network(777));
+        let mut s = Searcher::new(4);
+        s.set_network(Some(Arc::clone(&net)));
+        s.verify_eval = true;
+
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+        for fen in fens {
+            let board: Board = fen.parse().unwrap();
+            let limits = SearchLimits {
+                depth: Some(4),
+                nodes: Some(3000),
+                ..Default::default()
+            };
+            let res = s.search(&board, &[], &limits);
+            assert!(res.best_move.is_some(), "no move for {fen}");
+            s.clear_state();
+        }
     }
 
     #[test]

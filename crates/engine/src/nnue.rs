@@ -267,11 +267,11 @@ pub fn reference_eval(net: &Network, board: &Board) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Deterministic synthetic network used for consistency tests.
-    pub fn synthetic_network(seed: i64) -> Network {
+    pub(crate) fn synthetic_network(seed: i64) -> Network {
         let mut buf = vec![0u8; NETWORK_SIZE];
         let mut state = seed as u64 ^ 0x9E37_79B9_7F4A_7C15;
         let mut next = || {
