@@ -162,6 +162,15 @@ End-to-end harness validation after the fixes:
   games**. Previous incumbent archived and candidate promoted
   (`sha256=5dce46c678352ada00eb867fac96387ef2a88cd46fc80f70179fdbc5a98975c2`);
   persisted state `NEXT_GEN=5 PROMOTIONS=2`.
+- Gen-5 (datagen with gen-4 NNUE incumbent, 48 replay shards after pruning
+  the six gen-1 PST shards, 4,514,440 estimated positions, auto 296
+  batches/superbatch × 16 superbatches): parity `max_abs_diff_cp=9.49`,
+  `PARITY OK`; SPRT vs NNUE incumbent **62.41% (149W/49D/80L), +88.1 ±37.5
+  Elo, LLR 2.96**, **H1 accepted after 278 games**. Previous incumbent
+  archived and candidate promoted
+  (`sha256=5ecf89bc0fe767ae9bf069a7182eb516c563246ae04e3c52fecb54a4e4864a72`);
+  persisted state `NEXT_GEN=6 PROMOTIONS=3`. The next iteration automatically
+  uses the tightened SPRT bounds `[0, 5]`.
 
 ## Milestone 5 — Scaling & Optimizations
 
@@ -263,8 +272,8 @@ available now. Kept as an exploration probe; not used by `harness.sh`.
 The roadmap gates `128 -> 256 -> 512` scaling on ~1M positions per hidden
 neuron, so scaling is intentionally deferred:
 
-- Current default replay window after gen-4 (42 shards, 14,250,864 bytes):
-  **~3,314,154 positions** (`.vf` ≈ 4.3 bytes/position), i.e. **~25,891
+- Current default replay window after gen-5 (48 shards, 19,412,096 bytes):
+  **~4,514,440 positions** (`.vf` ≈ 4.3 bytes/position), i.e. **~35,269
   positions per neuron** at `HIDDEN_SIZE=128`. With 12,000 games/gen the
   48-shard window holds roughly four generations (~5.2M positions).
 - Threshold for 1M positions/neuron at 128 hidden neurons: **128,000,000
