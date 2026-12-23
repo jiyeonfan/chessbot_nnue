@@ -6,17 +6,17 @@ desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
 training → parity verification → `fastchess` SPRT gating → promotion.
 
 Current status: milestones M0–M6 are complete, and the automated harness has
-run through generation 13 (3 promotions). The next iteration (`gen 14`) runs
-with tightened SPRT bounds `[0, 5]`, a 1,200-round (2,400-game) SPRT cap, and a
-192-shard replay window.
+run through generation 14 (4 promotions). Gen 14 promoted the first new
+incumbent since gen 5 under tightened SPRT bounds `[0, 5]`, a 1,200-round
+(2,400-game) SPRT cap, and a 192-shard replay window; gen 15 is next.
 
 ## Current state
 
 | Item | Value |
 |---|---|
-| Incumbent network | `nets/incumbent.bin` (gen-5, plain `(768 -> 128)x2 -> 1`) |
-| Incumbent SHA-256 | `5ecf89bc0fe767ae9bf069a7182eb516c563246ae04e3c52fecb54a4e4864a72` |
-| Harness state | `NEXT_GEN=14`, `PROMOTIONS=3`, `LAST_GEN=13` (`logs/harness_state.env`) |
+| Incumbent network | `nets/incumbent.bin` (gen-14, plain `(768 -> 128)x2 -> 1`) |
+| Incumbent SHA-256 | `e0391eaa5384e70afa0d573e102199fe2b79b757d80780b90ac50ca860e5ff40` |
+| Harness state | `NEXT_GEN=15`, `PROMOTIONS=4`, `LAST_GEN=14` (`logs/harness_state.env`) |
 | Replay window | up to 192 shards / 512 MB (~1.3M positions per generation) |
 | SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 1,200-round cap (2,400 games max) |
 | Next run | `./auto_harness.sh -auto` (trains and gates from gen-14) |
@@ -38,10 +38,12 @@ Generation history (`logs/sprt-gen-*.log`):
 | 11 | NNUE gen-5 | 60.69% | `+75.4 ±22.2` Elo | rejected at 800-game cap (LLR 2.57) |
 | 12 | NNUE gen-5 | 62.12% | `+86.0 ±22.3` Elo | rejected at 800-game cap (LLR 2.89) |
 | 13 | NNUE gen-5 | 58.94% | `+62.8 ±21.5` Elo | rejected at 800-game cap (LLR 2.20) |
+| 14 | NNUE gen-5 | 58.17% | `+57.3 ±18.0` Elo | **promoted** (H1 at 1,194 games, LLR 2.95) |
 
 Gens 6–13 all scored positively against the gen-5 incumbent but were rejected
 because the `[0, 5]` SPRT bound needs ~1,200–1,500 games to certify a +60 Elo
-edge; the cap was raised to 1,200 rounds (2,400 games) for gen-14 onward.
+edge; the cap was raised to 1,200 rounds (2,400 games) for gen-14 onward, and
+gen 14 promoted on the first attempt.
 
 Full benchmarks, experiments, and diagnostics are in
 [`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes
@@ -287,7 +289,7 @@ These directories/files are intentionally git-ignored and hold live training sta
   positions per generation). `harness.sh` prunes the oldest shards beyond 192
   shards (~87 MB) or 512 MB.
 - `data/book.epd` — UHO Lichess opening book used by datagen and `fastchess`.
-- `nets/incumbent.bin` — current promoted network (gen-5); `nets/candidate.bin`
+- `nets/incumbent.bin` — current promoted network (gen-14); `nets/candidate.bin`
   exists only during a run; `nets/archive/` holds promoted nets.
 - `logs/harness_state.env` — persisted `NEXT_GEN`, `PROMOTIONS`, `LAST_GEN`.
 - `logs/gen-*.log`, `logs/sprt-gen-*.log(.pgn)` — per-generation evidence.
