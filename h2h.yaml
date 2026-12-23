@@ -1,0 +1,51 @@
+# Head-to-head configuration for `./h2h.sh`
+#
+# Runs chessbot against a Stockfish binary across a ladder of Stockfish
+# UCI_Elo bands. Each band is one fastchess match: `games` is played as
+# colour-reversed pairs (must be even), with random openings from the book.
+# Relative paths are resolved from the repository root.
+
+local:
+  cmd: target/release/engine
+  name: chessbot
+  # Set to null to use the handcrafted PST evaluation instead.
+  eval_file: nets/incumbent.bin
+  options:
+    Hash: 32
+    Threads: 1
+
+stockfish:
+  # Override with STOCKFISH_BIN=/path/to/stockfish if you keep it elsewhere.
+  path: third_party/stockfish/stockfish
+  name: stockfish
+  options:
+    Threads: 1
+    Hash: 32
+
+match:
+  # Limit per move/position. Set either `nodes` or `tc` to null to disable it.
+  nodes: 5000
+  tc: "10+0.1"
+  book: data/book.epd
+  book_format: epd
+  book_order: random
+  concurrency: 6
+  max_moves: 300
+  seed: 5000
+  seed_step: 1000
+  fastchess: ./fastchess
+  recover: true
+
+ladder:
+  # Default games per Elo band. Bands may override `games`, `nodes`, `tc`,
+  # `seed`, or add per-band `stockfish_options`.
+  games_per_band: 100
+  bands:
+    - elo: 1320
+    - elo: 1500
+    - elo: 1800
+    - elo: 2100
+    - elo: 2400
+
+# Per-run artifacts: <output_dir>/<timestamp>/{elo-*.pgn,elo-*.log,summary.md,summary.json}
+output_dir: logs/h2h

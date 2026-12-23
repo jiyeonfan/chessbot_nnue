@@ -94,3 +94,22 @@ Architecture: **Rust workspace (`engine` + `datagen` + `trainer`) + `viriformat`
 All benchmark logs, commands, parity outputs and SPRT summaries are recorded in
 `docs/RESULTS.md`. Run `cargo test --release --workspace` (green) and
 `cargo test --release -p engine --features pext` (green) after M5 changes.
+
+---
+
+## Milestone 6: Head-to-Head Evaluation vs Stockfish
+- [x] Design YAML-driven Elo ladder (`h2h.yaml`): local engine/net, Stockfish
+  binary path, node/time limits, opening book, concurrency, and per-band
+  `games` / limit / seed overrides.
+- [x] Add `h2h.sh` + `scripts/h2h.py`: one fastchess match per Stockfish
+  `UCI_LimitStrength`/`UCI_Elo` band, PGN parsing, per-band score/implied Elo
+  table, `summary.md` + `summary.json`.
+- [x] Add `scripts/fetch_stockfish.sh` to install the prebuilt Stockfish 19
+  binary under `third_party/stockfish/stockfish` (ignored by Git).
+- [x] Document config schema, outputs, smoke recipe and troubleshooting in
+  `docs/H2H.md` and README.
+
+**Acceptance Criteria:**
+- `./h2h.sh --dry-run` prints valid fastchess commands for every ladder band.
+- A small smoke run produces PGNs, logs, `summary.md`, and `summary.json`.
+- `cargo test --release --workspace` and pext tests remain green.

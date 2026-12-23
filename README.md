@@ -46,8 +46,11 @@ chessbot/
 │   ├── datagen/            # multithreaded self-play -> viriformat (.vf) shards
 │   └── trainer/            # bullet_lib CUDA trainer (.vf -> quantized .bin)
 ├── harness.sh              # datagen -> prune -> train -> parity -> SPRT -> promote
-├── scripts/                # setup, benchmark, experiment, and smoke-test helpers
+├── h2h.sh                  # local engine vs Stockfish Elo ladder (YAML config)
+├── h2h.yaml                # head-to-head ladder/match configuration
+├── scripts/                # setup, benchmark, experiment, smoke-test, and h2h helpers
 ├── docs/RESULTS.md         # benchmark and experiment log
+├── docs/H2H.md             # head-to-head harness plan/usage/config reference
 ├── data/                   # ignored: replay shards, book.epd
 ├── nets/                   # ignored: incumbent.bin, candidate.bin, archive/
 ├── checkpoints/            # ignored: bullet checkpoints
@@ -144,6 +147,23 @@ Quick isolated smoke test (uses throwaway dirs, overrides sizes via
 ```bash
 scripts/harness_smoke.sh
 ```
+
+### Head-to-head vs Stockfish
+
+`h2h.sh` runs chessbot against a Stockfish binary across an Elo ladder using
+`UCI_LimitStrength`/`UCI_Elo`, configured in `h2h.yaml` (bands, games per band,
+node/time limits, book, concurrency). It writes per-band PGN/logs and a summary
+with score and implied Elo per band.
+
+```bash
+scripts/fetch_stockfish.sh     # download Stockfish 19 into third_party/stockfish/stockfish
+./h2h.sh                       # run full ladder from h2h.yaml
+./h2h.sh --dry-run             # print planned fastchess commands
+./h2h.sh --elo 1500,1800       # run selected bands only
+```
+
+See [`docs/H2H.md`](docs/H2H.md) for the config schema, output format,
+smoke-test recipe, and troubleshooting.
 
 ### Build, test, and verify
 
