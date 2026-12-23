@@ -10,3 +10,6 @@
 /config.json
 /scripts/*.log
 *.Zone.Identifier
+__pycache__/
+*.pyc
+.DS_Store
