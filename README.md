@@ -1,0 +1,253 @@
+# chessbot
+
+A lightweight, self-contained **alpha-beta + NNUE** chess engine and autonomous
+self-play training harness written in Rust. It runs end-to-end on a single
+desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
+training → parity verification → `fastchess` SPRT gating → promotion.
+
+Current status: milestones M0–M5 are complete, and the automated harness has
+run through generation 6 (3 promotions). The next iteration (`gen 7`) will run
+automatically with tightened SPRT bounds `[0, 5]`.
+
+## Current state
+
+| Item | Value |
+|---|---|
+| Incumbent network | `nets/incumbent.bin` (gen-5, plain `(768 -> 128)x2 -> 1`) |
+| Incumbent SHA-256 | `5ecf89bc0fe767ae9bf069a7182eb516c563246ae04e3c52fecb54a4e4864a72` |
+| Harness state | `NEXT_GEN=7`, `PROMOTIONS=3`, `LAST_GEN=6` (`logs/harness_state.env`) |
+| Replay window | 48 shards, ~5.12M positions (22.0 MB `.vf`) |
+| SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`) |
+| Next run | `./harness.sh` (trains and gates gen-7) |
+
+Generation history (`logs/sprt-gen-*.log`):
+
+| Gen | Candidate vs | Result | SPRT | Outcome |
+|---:|---|---|---|---|
+| 1 | PST | 0W/0D/94L | rejected | tiny 65k-position shard, bad WDL blend |
+| 2 | PST | 49.31% | `-4.8 ±22.5` Elo | rejected at 800-game cap |
+| 3 | PST | 62.50% | `+88.7 ±40.1` Elo | **promoted** (H1 at 308 games) |
+| 4 | NNUE gen-3 | 55.56% | `+38.8 ±23.2` Elo | **promoted** (H1 at 666 games) |
+| 5 | NNUE gen-4 | 62.41% | `+88.1 ±37.5` Elo | **promoted** (H1 at 278 games) |
+| 6 | NNUE gen-5 | 53.62% | `+25.2 ±20.7` Elo | rejected at 800-game cap (tightened `[0,5]`) |
+
+Full benchmarks, experiments, and diagnostics are in
+[`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes
+are in [`plan.md`](plan.md); development conventions are in [`agents.md`](agents.md).
+
+## Architecture
+
+```text
+chessbot/
+├── .cargo/config.toml      # target-cpu=native, CUDA_PATH
+├── Cargo.toml              # workspace: engine, datagen, trainer
+├── crates/
+│   ├── engine/             # cozy-chess board, alpha-beta search, NNUE inference, UCI
+│   ├── datagen/            # multithreaded self-play -> viriformat (.vf) shards
+│   └── trainer/            # bullet_lib CUDA trainer (.vf -> quantized .bin)
+├── harness.sh              # datagen -> prune -> train -> parity -> SPRT -> promote
+├── scripts/                # setup, benchmark, experiment, and smoke-test helpers
+├── docs/RESULTS.md         # benchmark and experiment log
+├── data/                   # ignored: replay shards, book.epd
+├── nets/                   # ignored: incumbent.bin, candidate.bin, archive/
+├── checkpoints/            # ignored: bullet checkpoints
+└── logs/                   # ignored: harness logs, PGNs, state file
+```
+
+- **Engine** (`crates/engine`): `cozy-chess` move generation (fancy magics by
+  default, optional BMI2 `pext`), iterative-deepening alpha-beta search with
+  TT, quiescence, LMR, NMP, RFP, check extensions and killers, plus a
+  handcrafted PST bootstrap eval and quantized NNUE inference. NNUE is
+  `(768 -> 128) x 2 -> 1` dual-perspective SCReLU (`SCALE=400`, `QA=255`,
+  `QB=64`, 197,440-byte plain net), with an incremental accumulator stack
+  verified against reference evaluation at every search node. An 8-output-bucket
+  variant (`--output-buckets 8`, 201,024 bytes) is also supported.
+- **Datagen** (`crates/datagen`): embeds the engine directly (no UCI pipes),
+  plays self-play games from `data/book.epd` with randomized openings and a
+  per-move soft node limit, records quiet/tactical positions in viriformat
+  shards, and writes thread-local shard files with per-thread `BufWriter`s.
+- **Trainer** (`crates/trainer`): `bullet_lib` CUDA backend (RTX 3050 / SM 8.6)
+  streaming `.vf` shards, AdamW + cosine decay, eval-score distillation
+  (`--wdl 0` default), exports quantized `.bin` weights and can run a parity
+  check against the engine on 14 representative FENs.
+- **Harness** (`harness.sh`): fully automated self-play loop with rolling replay
+  pruning, a mandatory parity gate, and `fastchess` SPRT promotion gating.
+
+## Requirements
+
+- WSL2 (Ubuntu) with the repository on native ext4 (not `/mnt/c/`).
+- Rust toolchain (`rustc`/`cargo`; verified with 1.100.1). `rustup` lives under
+  `~/.cargo/bin`.
+- NVIDIA GPU + CUDA Toolkit (verified with RTX 3050 8 GB, CUDA 12.4). Keep
+  training, replay buffers, and `fastchess` concurrency within the WSL2 RAM cap
+  (8 GB by default).
+- Native build tools (`gcc`, `g++`, `make`, `cmake`, `ninja`, `git`, `curl`,
+  `python3`) for `fastchess` and dependencies.
+- `fastchess` binary at `./fastchess` and an EPD opening book at `data/book.epd`
+  (UHO Lichess, 2,632,036 positions).
+
+## Setup
+
+Inside WSL2, from the repository root:
+
+```bash
+# 1. Fetch/bundle dependencies and build fastchess + opening book
+scripts/env_check.sh           # check toolchain, CPU, memory, GPU
+scripts/clone_deps.sh          # clone bullet / fastchess references as needed
+scripts/build_fastchess_book.sh # build ./fastchess and download/extract data/book.epd
+
+# 2. Build release binaries
+cargo build --release --workspace
+```
+
+`fastchess` can also be obtained from its releases or built via
+`scripts/build_fastchess_book.sh`. The trainer's `bullet_lib` dependency is a
+pinned git revision in `crates/trainer/Cargo.toml` (CUDA feature enabled), so
+the first build requires network access and CUDA headers/libraries.
+
+## Quick start
+
+### Run the autonomous harness
+
+```bash
+./harness.sh
+```
+
+This starts from the state in `logs/harness_state.env`, builds the workspace,
+generates 12,000 self-play games with the incumbent (or PST for gen 1), prunes
+the replay window to its size limits, trains a candidate for 16 superbatches,
+verifies engine/trainer parity, runs an SPRT match against the incumbent over
+`data/book.epd`, and promotes the candidate only on `H1 was accepted`
+(archiving the old incumbent under `nets/archive/`). The generation counter,
+promotion count, and last generation are then written back to the state file.
+
+Key harness defaults (all overridable via environment variables):
+
+| Stage | Default | Environment override |
+|---|---|---|
+| Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH` |
+| Replay window | 48 shards / 512 MB | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
+| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, lr 1e-3, wdl 0, min ply 16 | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY` |
+| SPRT | 400 rounds (800 games), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
+| Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
+| Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
+
+Every generation logs to `logs/gen-<N>.log` and `logs/sprt-gen-<N>.log`
+(PGN alongside). The harness logs `replay-window` and `scale:` lines with
+estimated positions and positions per hidden neuron; hidden-layer scaling
+(`128 -> 256 -> 512`) is gated on ~1M positions per neuron (~128M positions
+for `H=128`) and is intentionally still deferred.
+
+Quick isolated smoke test (uses throwaway dirs, overrides sizes via
+`scripts/harness_smoke.sh`):
+
+```bash
+scripts/harness_smoke.sh
+```
+
+### Build, test, and verify
+
+```bash
+cargo build --release --workspace
+cargo test --release --workspace
+cargo test --release -p engine --features pext
+./fastchess --compliance ./target/release/engine
+```
+
+### Engine
+
+```bash
+# UCI mode (stdin/stdout)
+./target/release/engine
+
+# Fixed-depth benchmark on three positions (optional NNUE via EVALFILE)
+EVALFILE=nets/incumbent.bin ./target/release/engine bench 10 64
+
+# Evaluate sample FENs with a net (or "-" for handcrafted PST)
+cargo run --release -p engine --example eval -- nets/incumbent.bin "<FEN>"
+```
+
+UCI options: `Hash` (MB, default 64), `Threads` (accepted/stored; search is
+single-threaded), `EvalFile` (path to quantized `.bin`; empty falls back to
+handcrafted PST eval), `Move Overhead`. The engine supports `uci`, `isready`,
+`ucinewgame`, `position`, `go` (depth, nodes, movetime, time controls), `stop`,
+and `quit`.
+
+### Datagen
+
+```bash
+./target/release/datagen \
+  --threads 12 --games 12000 --nodes 6500 --hash 16 \
+  --out data/replay/gen-7-seed1007.vf \
+  --book data/book.epd --seed 1007 \
+  --eval nets/incumbent.bin
+```
+
+Options: `--threads`, `--games`, `--nodes` (soft node limit centered ±25%),
+`--out` (shard path/prefix; threads append `-t<N>`), `--book`, `--seed`,
+`--hash` (MB per thread), `--eval` (optional NNUE `.bin`), `--max-plies`,
+`--win-adj`, `--draw-adj`, `--quiet`.
+
+### Trainer
+
+```bash
+# Train a candidate (defaults shown)
+./target/release/trainer \
+  --data data/replay --out nets/candidate.bin \
+  --superbatches 16 --batch-size 16384 \
+  --threads 4 --buffer-mb 256 \
+  --checkpoints checkpoints --net-id g7 --seed 1007 \
+  --min-ply 16 --lr 0.001 --wdl 0.0
+
+# Parity gate: quantized engine eval vs bullet trainer eval on 14 FENs
+./target/release/trainer parity checkpoints/g7-16 --net nets/candidate.bin
+
+# Optional: validate an exported net against recorded search scores in a .vf shard
+cargo run --release -p trainer --example vf_validate -- nets/candidate.bin data/replay [max_games]
+```
+
+Trainer options: `--data` (`.vf` shard or directory), `--out`, `--superbatches`
+(default 16), `--batches-per-superbatch` (default: auto ~one pass over the data
+per superbatch), `--batch-size` (16384), `--lr` (0.001), `--wdl` (0.0; pure
+eval-score distillation), `--threads` (4), `--buffer-mb` (256), `--checkpoints`,
+`--net-id`, `--seed`, `--device`, `--min-ply` (16), `--output-buckets` (1 or 8).
+The trainer filters tactical/check/min-ply positions and exports plain
+197,440-byte or 8-output-bucket 201,024-byte networks; the engine auto-detects
+the architecture from file size.
+
+## Generated files and state
+
+These directories/files are intentionally git-ignored and hold live training state:
+
+- `data/replay/` — rolling window of `.vf` self-play shards (48 shards, ~5.1M
+  positions). `harness.sh` prunes the oldest shards beyond 48 shards or 512 MB.
+- `data/book.epd` — UHO Lichess opening book used by datagen and `fastchess`.
+- `nets/incumbent.bin` — current promoted network (gen-5); `nets/candidate.bin`
+  exists only during a run; `nets/archive/` holds promoted nets.
+- `logs/harness_state.env` — persisted `NEXT_GEN`, `PROMOTIONS`, `LAST_GEN`.
+- `logs/gen-*.log`, `logs/sprt-gen-*.log(.pgn)` — per-generation evidence.
+- `checkpoints/` — bullet training checkpoints used by the parity gate.
+- `fastchess`, `third_party/`, `target/`, `engines/`, `config.json` — local
+  tools/build artifacts.
+
+## Notes and troubleshooting
+
+- **Repo filesystem:** keep everything on WSL2 ext4; building/running on
+  `/mnt/c/` is much slower and can break file permissions.
+- **CUDA:** the trainer needs the CUDA toolkit and a working `nvidia-smi` in
+  WSL2 (`CUDA_PATH=/usr` is set via `.cargo/config.toml`). Use `--device 0` for
+  the RTX 3050.
+- **Memory:** WSL2 defaults to ~8 GB. The harness defaults (256 MB shuffle
+  buffer, 16 MB datagen hash/thread, 32 MB SPRT hash, 6 concurrent games) are
+  sized to fit; adjust `HARNESS_*` variables if you change hardware.
+- **No promotion without evidence:** the harness only replaces
+  `nets/incumbent.bin` when `fastchess` reports `H1 was accepted`; rejected or
+  capped candidates are deleted and the incumbent is retained.
+- **Replay window recovery:** if `data/replay` is empty, run datagen or let
+  `harness.sh` generate the first shard; if `nets/incumbent.bin` is missing,
+  the harness starts from the handcrafted PST eval and bootstraps gen 1.
+- **Parity failures:** if `trainer parity` fails, confirm the checkpoint
+  directory (`checkpoints/g<N>-<superbatches>`) matches the candidate and that
+  the trainer/engine `HIDDEN_SIZE`/`QA`/`QB`/`SCALE` constants are in sync.
+- **Experiments:** benchmark/experiment scripts under `scripts/` reproduce the
+  measurements in `docs/RESULTS.md` (PEXT, search SPRT, output buckets, etc.).
