@@ -39,11 +39,11 @@ fn usage() {
          Train mode:\n\
            --data PATH             .vf shard or directory of shards (default data/)\n\
            --out PATH              exported quantised network (default nets/candidate.bin)\n\
-           --superbatches N        number of superbatches (default 4)\n\
+           --superbatches N        number of superbatches (default 16)\n\
            --batches-per-superbatch N  default: auto (~1 pass over data per superbatch)\n\
            --batch-size N          default 16384\n\
            --lr F                  initial learning rate (default 0.001)\n\
-           --wdl F                 WDL blend lambda (default 0.75)\n\
+           --wdl F                 WDL blend lambda (default 0.0)\n\
            --threads N             dataloader threads (default 4)\n\
            --buffer-mb N           shuffle buffer in MiB (default 256)\n\
            --checkpoints DIR       checkpoint output directory (default checkpoints)\n\
@@ -84,11 +84,11 @@ impl Default for TrainArgs {
         Self {
             data: "data/".to_string(),
             out: "nets/candidate.bin".to_string(),
-            superbatches: 4,
+            superbatches: 16,
             batches_per_superbatch: None,
             batch_size: 16_384,
             lr: 0.001,
-            wdl: 0.75,
+            wdl: 0.0,
             threads: 4,
             buffer_mb: 256,
             checkpoints: "checkpoints".to_string(),
@@ -116,11 +116,11 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
         match arg {
             "--data" => cfg.data = next(),
             "--out" => cfg.out = next(),
-            "--superbatches" => cfg.superbatches = next().parse().unwrap_or(4).max(1),
+            "--superbatches" => cfg.superbatches = next().parse().unwrap_or(16).max(1),
             "--batches-per-superbatch" => cfg.batches_per_superbatch = next().parse().ok(),
             "--batch-size" => cfg.batch_size = next().parse().unwrap_or(16384).max(1),
             "--lr" => cfg.lr = next().parse().unwrap_or(0.001),
-            "--wdl" => cfg.wdl = next().parse().unwrap_or(0.75),
+            "--wdl" => cfg.wdl = next().parse().unwrap_or(0.0),
             "--threads" => cfg.threads = next().parse().unwrap_or(4).max(1),
             "--buffer-mb" => cfg.buffer_mb = next().parse().unwrap_or(256).max(1),
             "--checkpoints" => cfg.checkpoints = next(),
@@ -189,12 +189,12 @@ fn run_train(args: &[String]) {
         .sum();
     // ~4 bytes per recorded position plus small per-game header overhead.
     let est_positions = (total_bytes / 4).max(1);
-    // Use at least 64 batches per superbatch when a replay window is still
-    // small, otherwise the optimizer takes only a handful of steps per pass
-    // and the freshly initialised network never moves beyond random play.
+    // Default to roughly one pass over the recorded positions per superbatch.
+    // (An earlier floor of 64 batches repeated a small replay window 10-15x
+    // per superbatch, which overfit the network and made its eval noisy.)
     let bps = cfg
         .batches_per_superbatch
-        .unwrap_or_else(|| (est_positions as usize / cfg.batch_size).max(64));
+        .unwrap_or_else(|| (est_positions as usize / cfg.batch_size).max(1));
     let end_superbatch = cfg.superbatches;
 
     println!(
