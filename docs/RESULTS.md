@@ -76,9 +76,10 @@ Verified runs:
   nodes, 1 superbatch, 60 SPRT rounds @ 800 nodes): completed autonomously in
   11 s, trained/exported/parity-checked candidate, ran 94 games and logged
   `SPRT ([0.00, 15.00]) completed - H0 was accepted`, discarded candidate.
-- Default iteration (`./harness.sh`, 600 games @ 6500 nodes, 4 superbatches,
-  200 SPRT rounds @ 5000 nodes): completed autonomously in 53 s and logged
-  `SPRT ([0.00, 15.00]) completed - H0 was accepted` (candidate discarded).
+- Initial default iteration (before the NNUE tuning below; 600 games @ 6500
+  nodes, 4 superbatches, 200 SPRT rounds @ 5000 nodes): completed autonomously
+  in 53 s and logged `SPRT ([0.00, 15.00]) completed - H0 was accepted`
+  (candidate discarded).
   Logs are in `logs/gen-1.log` and `logs/sprt-gen-1.log` with PGN
   `logs/sprt-gen-1.pgn`.
 
@@ -88,6 +89,72 @@ With 256 optimizer steps the starter net overfits noisy low-depth WDL/eval
 targets and loses to the handcrafted baseline; SPRT correctly rejects it. The
 replay window is designed to grow across generations until enough positions
 exist for the policy to promote.
+
+### NNUE strength diagnosis and fix
+
+Initial candidates lost catastrophically to PST (gen-1: 0-94; a diagnosis net
+trained with 4 superbatches × 64 batches on the same 65k positions: 3W/2D/93L,
+Elo -548). Investigation ruled out inference/search bugs:
+
+- `reference_eval` parity passes for plain and 8-output-bucket nets (max diff
+  6.7 cp on 14 FENs).
+- New regression tests in `crates/engine/src/search.rs` verify incremental
+  accumulators against `reference_eval` across castling, en passant and
+  promotions, and at every evaluated node during an actual node-limited search
+  with a synthetic net (`search_eval_matches_reference_at_every_node`).
+- Large static-eval correlation with PST (r≈0.97) did not imply playing
+  strength: held-out eval error was still ~170 cp RMSE.
+
+The root cause was data scale plus trainer defaults. The 65k-position shard is
+far too small for a ~198k-parameter net, and the trainer's old
+`batches_per_superbatch = max(64, ...)` rule repeated that shard ~60 times over
+4 superbatches (and even more after tactical/check filtering). Held-out
+evaluation on the gen-1 shard gave `wdl=0` MAE 114 cp / RMSE 172 cp on
+`|target|<=1000` (training-data MAE 61 cp), confirming overfitting; `wdl=0.75`
+and `0.5` were even worse and lost -365 to -478 Elo.
+
+On a 12,000-game self-play set (1,297,986 positions, 6 threads, 1744 pos/s,
+744 s) trained on 5 shards and validated on the 6th, held-out MAE dropped to
+~85 cp (RMSE ~154 cp). SPRT vs PST (5000 nodes, `[0,15]`, 400-round cap):
+
+| Trainer config | Held-out RMSE | SPRT result |
+|---|---:|---|
+| 4 sb × 64 batches, `wdl=0` | 157.2 cp | 47.1%, -20.0 Elo (400 games) |
+| 8 sb × 64 batches, `wdl=0` | 153.8 cp | 53.0%, +20.9 Elo (400 games) |
+| 12 sb × 64 batches, `wdl=0` | 155.4 cp | 54.8%, +33.1 Elo (400 games) |
+| 16 sb × 64 batches, `wdl=0` | 153.6 cp | **57.6%, +53.5 Elo, H1 accepted (484 games)** |
+| 24 sb × 64 batches, `wdl=0` | 154.0 cp | **56.2%, +43.1 Elo, H1 accepted (632 games)** |
+| 32 sb × 64 batches, `wdl=0` | 154.9 cp | 49.8%, -1.7 Elo (800 games) |
+| 8 sb × 64 batches, 8 output buckets | 155.5 cp | 49.9%, -0.9 Elo (400 games) |
+
+Fixes applied:
+
+- `crates/trainer`: default `batches_per_superbatch` is now ~one pass over the
+  data (`max(1, est_positions / batch_size)`) instead of flooring at 64;
+  defaults changed to 16 superbatches and `wdl=0` (pure eval distillation of
+  the stored self-play search scores). Added
+  `crates/trainer/examples/vf_validate.rs` to compare an exported net against
+  recorded `.vf` search scores on a held-out shard.
+- `harness.sh`: defaults now generate 12,000 games on 12 datagen threads (12
+  shards/gen, ~1.3M positions), keep up to 48 shards (~4 generations, ~5.2M
+  positions) in the replay window, train for 16 superbatches with `wdl=0`, and
+  allow 400 SPRT rounds (800 games) before hitting the cap. Smoke runs still
+  override all of these via `scripts/harness_smoke.sh`.
+
+End-to-end harness validation after the fixes:
+
+- Gen-2 (`HARNESS_GAMES=6000`, 18 replay shards, 723,430 estimated positions,
+  auto 47 batches/superbatch × 16 superbatches): held-out eval on the big
+  validation shard MAE 86.4 cp / RMSE 154.2 cp; SPRT vs PST 49.31%
+  (326W/137D/337L), -4.8 ±22.5 Elo over 800 games. H1 not reached within cap;
+  candidate correctly discarded.
+- Gen-3 (`HARNESS_GAMES=12000`, 30 replay shards, 2,032,019 estimated
+  positions, auto 133 batches/superbatch × 16 superbatches): parity
+  `max_abs_diff_cp=6.26`, `PARITY OK`; SPRT vs PST **62.50% (172W/41D/95L),
+  +88.7 ±40.1 Elo, LLR 2.95**, **H1 accepted after 308 games**. Candidate
+  promoted to `nets/incumbent.bin`
+  (`sha256=b0b361f44ce859eff7298fcba6135a203597241b87556e93dcfaedc107ac0b39`);
+  persisted state `NEXT_GEN=4 PROMOTIONS=1`.
 
 ## Milestone 5 — Scaling & Optimizations
 

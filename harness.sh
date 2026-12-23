@@ -41,24 +41,29 @@ GEN="${HARNESS_GEN:-$NEXT_GEN}"
 
 # ---- Tunables --------------------------------------------------------------
 SEED="${HARNESS_SEED:-$((1000 + GEN))}"
-DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-6}"
-DATAGEN_GAMES="${HARNESS_GAMES:-600}"
+DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-12}"
+DATAGEN_GAMES="${HARNESS_GAMES:-12000}"
 DATAGEN_NODES="${HARNESS_NODES:-6500}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
-MAX_SHARDS="${HARNESS_MAX_SHARDS:-24}"
+# With 12 datagen threads, each 12,000-game generation writes 12 shards
+# (~1.3M positions); 48 shards keeps roughly four generations (~5.2M
+# positions) in the rolling replay window.
+MAX_SHARDS="${HARNESS_MAX_SHARDS:-48}"
 MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-512}"
 HIDDEN_SIZE=128
 
 TRAIN_THREADS="${HARNESS_TRAIN_THREADS:-4}"
 TRAIN_BUFFER_MB="${HARNESS_TRAIN_BUFFER_MB:-256}"
 TRAIN_BATCH_SIZE="${HARNESS_BATCH_SIZE:-16384}"
-SUPERBATCHES="${HARNESS_SUPERBATCHES:-4}"
+SUPERBATCHES="${HARNESS_SUPERBATCHES:-16}"
 BATCHES_PER_SB="${HARNESS_BATCHES_PER_SB:-}"
 MIN_PLY="${HARNESS_MIN_PLY:-16}"
 LR="${HARNESS_LR:-0.001}"
-WDL="${HARNESS_WDL:-0.75}"
+# Pure eval distillation (the self-play shards already store search eval);
+# blending in noisy low-depth self-play WDL targets hurt held-out accuracy.
+WDL="${HARNESS_WDL:-0.0}"
 
-SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-200}"   # rounds * 2 games (colour reversed)
+SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-400}"   # rounds * 2 games (colour reversed)
 SPRT_CONCURRENCY="${HARNESS_SPRT_CONCURRENCY:-6}"
 SPRT_NODES="${HARNESS_SPRT_NODES:-5000}"
 SPRT_TC="${HARNESS_SPRT_TC:-10+0.1}"
