@@ -155,6 +155,13 @@ End-to-end harness validation after the fixes:
   promoted to `nets/incumbent.bin`
   (`sha256=b0b361f44ce859eff7298fcba6135a203597241b87556e93dcfaedc107ac0b39`);
   persisted state `NEXT_GEN=4 PROMOTIONS=1`.
+- Gen-4 (datagen with NNUE incumbent, 42 replay shards, 3,314,154 estimated
+  positions, auto 217 batches/superbatch × 16 superbatches): parity
+  `max_abs_diff_cp=24.31`, `PARITY OK`; SPRT vs NNUE incumbent **55.56%
+  (302W/136D/228L), +38.8 ±23.2 Elo, LLR 2.99**, **H1 accepted after 666
+  games**. Previous incumbent archived and candidate promoted
+  (`sha256=5dce46c678352ada00eb867fac96387ef2a88cd46fc80f70179fdbc5a98975c2`);
+  persisted state `NEXT_GEN=5 PROMOTIONS=2`.
 
 ## Milestone 5 — Scaling & Optimizations
 
@@ -231,6 +238,15 @@ vs. output-bucketed 3,808,443 NPS (3,857,953 nodes), ~0.5% difference
 therefore cheap and ready for future harness experiments, but no promotion is
 claimed from the tiny 65k-position replay window.
 
+Retest on the 42-shard gen-4 replay window (3.31M positions, seed 1004, 16
+superbatches × auto 217 batches): plain held-out `big_val` RMSE 154.0 cp vs.
+output-bucketed 154.3 cp; both passed 14-FEN parity (max diff 13.35 / 16.70
+cp). Direct head-to-head SPRT (`exp_b8` vs `exp_plain`, 5000 nodes, 400-round
+cap): 800 games, 50.69% (325W/161D/314L), **+4.8 ±21.2 Elo** — neutral, so the
+default remains plain (`--output-buckets 1`). Retraining the plain config also
+scored +27.0 ±21.0 Elo over the saved gen-4 incumbent without reaching H1,
+indicating roughly ±20 Elo of retrain/luck variance at this sample size.
+
 **Input buckets (probe):**
 `crates/trainer/examples/input_buckets_probe.rs` trains bullet's
 `ChessBucketsMirrored` (10 king buckets based on the progression example's
@@ -247,17 +263,35 @@ available now. Kept as an exploration probe; not used by `harness.sh`.
 The roadmap gates `128 -> 256 -> 512` scaling on ~1M positions per hidden
 neuron, so scaling is intentionally deferred:
 
-- Current default replay window: 6 shards, 282,580 bytes, ~65,716 recorded
-  positions (`.vf` ≈ 4.3 bytes/position), i.e. **~513 positions per neuron** at
-  `HIDDEN_SIZE=128`.
+- Current default replay window after gen-4 (42 shards, 14,250,864 bytes):
+  **~3,314,154 positions** (`.vf` ≈ 4.3 bytes/position), i.e. **~25,891
+  positions per neuron** at `HIDDEN_SIZE=128`. With 12,000 games/gen the
+  48-shard window holds roughly four generations (~5.2M positions).
 - Threshold for 1M positions/neuron at 128 hidden neurons: **128,000,000
   positions** (~550 MB of `.vf` data), above the current 512 MB replay budget
   (the budget would also need to grow for `H=256`).
 - `harness.sh` now logs `est_positions`, `positions_per_neuron`, and a
   `scale: ... deferred/ready` line after pruning every generation so the
   trigger is observable. Smoke run example:
-  `shards=12 bytes=108264 est_positions=25177 positions_per_neuron=196` →
-  `scaling deferred (need 128000000 positions for 1M/neuron, have 25177)`.
+  `shards=6 bytes=55444 est_positions=12893 positions_per_neuron=100` →
+  `scaling deferred (need 128000000 positions for 1M/neuron, have 12893)`.
 - No `HIDDEN_SIZE`/parity change was made because the trigger is not met; when
   reached, `HIDDEN_SIZE` and `NETWORK_SIZE` in `crates/engine/src/nnue.rs` must
   be updated together with the trainer constants and parity re-run.
+
+### 5.5 NNUE inference SIMD probe
+
+A manual AVX2 `SCReLU` dot-product path (8-lane i16->i32 clamp/square/multiply
+with scalar fallback and an equality test) was benchmarked against the scalar
+implementation using `EVALFILE=nets/incumbent.bin engine bench 8 64`, three
+alternating runs each:
+
+| Implementation | Depth-8 total NPS (3 runs) |
+|---|---|
+| Scalar loop | 3,810,063 / 3,876,626 / 3,857,755 (mean ~3.85M) |
+| Manual AVX2 | 3,812,682 / 3,857,755 / 3,735,658 (mean ~3.80M) |
+
+No speedup was observed: with `target-cpu=native` LLVM already auto-vectorizes
+the scalar accumulators/eval loop, and the search/movegen overhead dominates.
+The manual intrinsics were reverted, keeping the simpler scalar code (same
+decision as the `pext` probe).
