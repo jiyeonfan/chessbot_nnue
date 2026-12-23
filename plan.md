@@ -75,6 +75,7 @@ Architecture: **Rust workspace (`engine` + `datagen` + `trainer`) + `viriformat`
   4. Run `fastchess` SPRT match (`candidate.bin` vs. `incumbent.bin`) over `data/book.epd`.
   5. Promote `candidate.bin` -> `incumbent.bin` (archiving the previous net) **only** if SPRT passes; otherwise discard and continue.
 - [x] Support clean early-generation SPRT bounds (`elo0=0 elo1=15`) tightening to `elo0=0 elo1=5` once gains slow down.
+- [x] Add `auto_harness.sh` to loop `harness.sh` for N generations (`-<N>`) or indefinitely (`-auto`), with safety kill via Ctrl-C/SIGTERM, `logs/harness.stop`, `-stop` (PID file), and stop-on-nonzero-exit.
 
 **Acceptance Criteria:**
 - One full end-to-end iteration of `harness.sh` completes autonomously and logs SPRT results.

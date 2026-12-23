@@ -5,8 +5,8 @@ self-play training harness written in Rust. It runs end-to-end on a single
 desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
 training → parity verification → `fastchess` SPRT gating → promotion.
 
-Current status: milestones M0–M5 are complete, and the automated harness has
-run through generation 6 (3 promotions). The next iteration (`gen 7`) will run
+Current status: milestones M0–M6 are complete, and the automated harness has
+run through generation 7 (3 promotions). The next iteration (`gen 8`) will run
 automatically with tightened SPRT bounds `[0, 5]`.
 
 ## Current state
@@ -15,10 +15,10 @@ automatically with tightened SPRT bounds `[0, 5]`.
 |---|---|
 | Incumbent network | `nets/incumbent.bin` (gen-5, plain `(768 -> 128)x2 -> 1`) |
 | Incumbent SHA-256 | `5ecf89bc0fe767ae9bf069a7182eb516c563246ae04e3c52fecb54a4e4864a72` |
-| Harness state | `NEXT_GEN=7`, `PROMOTIONS=3`, `LAST_GEN=6` (`logs/harness_state.env`) |
+| Harness state | `NEXT_GEN=8`, `PROMOTIONS=3`, `LAST_GEN=7` (`logs/harness_state.env`) |
 | Replay window | 48 shards, ~5.12M positions (22.0 MB `.vf`) |
 | SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`) |
-| Next run | `./harness.sh` (trains and gates gen-7) |
+| Next run | `./harness.sh` (trains and gates gen-8) or `./auto_harness.sh -10` |
 
 Generation history (`logs/sprt-gen-*.log`):
 
@@ -30,6 +30,7 @@ Generation history (`logs/sprt-gen-*.log`):
 | 4 | NNUE gen-3 | 55.56% | `+38.8 ±23.2` Elo | **promoted** (H1 at 666 games) |
 | 5 | NNUE gen-4 | 62.41% | `+88.1 ±37.5` Elo | **promoted** (H1 at 278 games) |
 | 6 | NNUE gen-5 | 53.62% | `+25.2 ±20.7` Elo | rejected at 800-game cap (tightened `[0,5]`) |
+| 7 | NNUE gen-5 | 56.44% | `+45.0 ±20.8` Elo | rejected at 800-game cap (LLR 1.61, below 2.94) |
 
 Full benchmarks, experiments, and diagnostics are in
 [`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes
@@ -46,6 +47,7 @@ chessbot/
 │   ├── datagen/            # multithreaded self-play -> viriformat (.vf) shards
 │   └── trainer/            # bullet_lib CUDA trainer (.vf -> quantized .bin)
 ├── harness.sh              # datagen -> prune -> train -> parity -> SPRT -> promote
+├── auto_harness.sh         # run harness.sh N times (-10) or forever (-auto)
 ├── h2h.sh                  # local engine vs Stockfish Elo ladder (YAML config)
 ├── h2h.yaml                # head-to-head ladder/match configuration
 ├── scripts/                # setup, benchmark, experiment, smoke-test, and h2h helpers
@@ -148,6 +150,37 @@ Quick isolated smoke test (uses throwaway dirs, overrides sizes via
 scripts/harness_smoke.sh
 ```
 
+### Continuous training loop (`auto_harness.sh`)
+
+`auto_harness.sh` invokes `harness.sh` repeatedly, continuing from the current
+state in `logs/harness_state.env` (one full generation per invocation):
+
+```bash
+./auto_harness.sh -10      # run 10 generations starting at NEXT_GEN
+./auto_harness.sh -auto    # keep training until stopped
+./auto_harness.sh -stop    # stop a running auto_harness.sh instance
+./auto_harness.sh --help
+```
+
+Safety kill / stop controls:
+
+- **Ctrl-C / `SIGTERM` / `SIGHUP`** stops the loop, terminates the running
+  `harness.sh` and its whole process group (datagen, trainer, fastchess), and
+  removes the PID file.
+- **`touch logs/harness.stop`** (or `$AUTO_HARNESS_STOP_FILE`) is polled every
+  second; when seen, the loop kills the running harness, deletes the stop file,
+  and exits with code 130.
+- **`./auto_harness.sh -stop`** reads `logs/auto_harness.pid`, sends `SIGTERM`
+  to the loop (which performs the child cleanup), and falls back to `SIGKILL`
+  after 5 seconds.
+- **Non-zero harness exit** stops the loop immediately (no silent retries).
+- Only one `auto_harness.sh` instance can run at a time (PID file guard).
+
+Loop activity is logged to `logs/auto_harness.log` (and stdout). Control files:
+`logs/auto_harness.pid`, `logs/harness.stop`; all are removed on clean exit.
+Paths are overridable via `AUTO_HARNESS_STOP_FILE`, `AUTO_HARNESS_PID_FILE`,
+`AUTO_HARNESS_LOG`, and the usual `HARNESS_*` variables.
+
 ### Head-to-head vs Stockfish
 
 `h2h.sh` runs chessbot against a Stockfish binary across an Elo ladder using
@@ -246,6 +279,9 @@ These directories/files are intentionally git-ignored and hold live training sta
   exists only during a run; `nets/archive/` holds promoted nets.
 - `logs/harness_state.env` — persisted `NEXT_GEN`, `PROMOTIONS`, `LAST_GEN`.
 - `logs/gen-*.log`, `logs/sprt-gen-*.log(.pgn)` — per-generation evidence.
+- `logs/auto_harness.log`, `logs/auto_harness.pid`, `logs/harness.stop` — loop
+  log, single-instance PID file, and stop-file flag (control files are
+  transient).
 - `checkpoints/` — bullet training checkpoints used by the parity gate.
 - `fastchess`, `third_party/`, `target/`, `engines/`, `config.json` — local
   tools/build artifacts.
