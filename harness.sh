@@ -46,9 +46,9 @@ DATAGEN_GAMES="${HARNESS_GAMES:-12000}"
 DATAGEN_NODES="${HARNESS_NODES:-6500}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
 # With 12 datagen threads, each 12,000-game generation writes 12 shards
-# (~1.3M positions); 48 shards keeps roughly four generations (~5.2M
-# positions) in the rolling replay window.
-MAX_SHARDS="${HARNESS_MAX_SHARDS:-48}"
+# (~1.3M positions); 192 shards keeps roughly sixteen generations (~87 MB,
+# well under the 512 MB byte cap) in the rolling replay window.
+MAX_SHARDS="${HARNESS_MAX_SHARDS:-192}"
 MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-512}"
 HIDDEN_SIZE=128
 
@@ -63,7 +63,10 @@ LR="${HARNESS_LR:-0.001}"
 # blending in noisy low-depth self-play WDL targets hurt held-out accuracy.
 WDL="${HARNESS_WDL:-0.0}"
 
-SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-400}"   # rounds * 2 games (colour reversed)
+# rounds * 2 games (colour reversed). Under the tightened [0, 5] bound a
+# +25..+80 Elo candidate needs roughly 800-2600 games to accumulate
+# LLR 2.94, so an 800-game cap (400 rounds) rejected nearly all real gains.
+SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-1200}"
 SPRT_CONCURRENCY="${HARNESS_SPRT_CONCURRENCY:-6}"
 SPRT_NODES="${HARNESS_SPRT_NODES:-5000}"
 SPRT_TC="${HARNESS_SPRT_TC:-10+0.1}"

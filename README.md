@@ -6,8 +6,9 @@ desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
 training → parity verification → `fastchess` SPRT gating → promotion.
 
 Current status: milestones M0–M6 are complete, and the automated harness has
-run through generation 7 (3 promotions). The next iteration (`gen 8`) will run
-automatically with tightened SPRT bounds `[0, 5]`.
+run through generation 13 (3 promotions). The next iteration (`gen 14`) runs
+with tightened SPRT bounds `[0, 5]`, a 1,200-round (2,400-game) SPRT cap, and a
+192-shard replay window.
 
 ## Current state
 
@@ -15,10 +16,10 @@ automatically with tightened SPRT bounds `[0, 5]`.
 |---|---|
 | Incumbent network | `nets/incumbent.bin` (gen-5, plain `(768 -> 128)x2 -> 1`) |
 | Incumbent SHA-256 | `5ecf89bc0fe767ae9bf069a7182eb516c563246ae04e3c52fecb54a4e4864a72` |
-| Harness state | `NEXT_GEN=8`, `PROMOTIONS=3`, `LAST_GEN=7` (`logs/harness_state.env`) |
-| Replay window | 48 shards, ~5.12M positions (22.0 MB `.vf`) |
-| SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`) |
-| Next run | `./harness.sh` (trains and gates gen-8) or `./auto_harness.sh -10` |
+| Harness state | `NEXT_GEN=14`, `PROMOTIONS=3`, `LAST_GEN=13` (`logs/harness_state.env`) |
+| Replay window | up to 192 shards / 512 MB (~1.3M positions per generation) |
+| SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 1,200-round cap (2,400 games max) |
+| Next run | `./auto_harness.sh -auto` (trains and gates from gen-14) |
 
 Generation history (`logs/sprt-gen-*.log`):
 
@@ -30,7 +31,17 @@ Generation history (`logs/sprt-gen-*.log`):
 | 4 | NNUE gen-3 | 55.56% | `+38.8 ±23.2` Elo | **promoted** (H1 at 666 games) |
 | 5 | NNUE gen-4 | 62.41% | `+88.1 ±37.5` Elo | **promoted** (H1 at 278 games) |
 | 6 | NNUE gen-5 | 53.62% | `+25.2 ±20.7` Elo | rejected at 800-game cap (tightened `[0,5]`) |
-| 7 | NNUE gen-5 | 56.44% | `+45.0 ±20.8` Elo | rejected at 800-game cap (LLR 1.61, below 2.94) |
+| 7 | NNUE gen-5 | 56.44% | `+45.0 ±20.8` Elo | rejected at 800-game cap (LLR 1.61) |
+| 8 | NNUE gen-5 | 56.81% | `+47.6 ±21.3` Elo | rejected at 800-game cap (LLR 1.68) |
+| 9 | NNUE gen-5 | 58.56% | `+60.1 ±22.5` Elo | rejected at 800-game cap (LLR 2.03) |
+| 10 | NNUE gen-5 | 60.12% | `+71.3 ±21.7` Elo | rejected at 800-game cap (LLR 2.49) |
+| 11 | NNUE gen-5 | 60.69% | `+75.4 ±22.2` Elo | rejected at 800-game cap (LLR 2.57) |
+| 12 | NNUE gen-5 | 62.12% | `+86.0 ±22.3` Elo | rejected at 800-game cap (LLR 2.89) |
+| 13 | NNUE gen-5 | 58.94% | `+62.8 ±21.5` Elo | rejected at 800-game cap (LLR 2.20) |
+
+Gens 6–13 all scored positively against the gen-5 incumbent but were rejected
+because the `[0, 5]` SPRT bound needs ~1,200–1,500 games to certify a +60 Elo
+edge; the cap was raised to 1,200 rounds (2,400 games) for gen-14 onward.
 
 Full benchmarks, experiments, and diagnostics are in
 [`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes
@@ -131,9 +142,9 @@ Key harness defaults (all overridable via environment variables):
 | Stage | Default | Environment override |
 |---|---|---|
 | Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH` |
-| Replay window | 48 shards / 512 MB | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
+| Replay window | 192 shards / 512 MB | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
 | Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, lr 1e-3, wdl 0, min ply 16 | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY` |
-| SPRT | 400 rounds (800 games), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
+| SPRT | 1,200 rounds (2,400 games max), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
 
@@ -272,8 +283,9 @@ the architecture from file size.
 
 These directories/files are intentionally git-ignored and hold live training state:
 
-- `data/replay/` — rolling window of `.vf` self-play shards (48 shards, ~5.1M
-  positions). `harness.sh` prunes the oldest shards beyond 48 shards or 512 MB.
+- `data/replay/` — rolling window of `.vf` self-play shards (12 shards / ~1.3M
+  positions per generation). `harness.sh` prunes the oldest shards beyond 192
+  shards (~87 MB) or 512 MB.
 - `data/book.epd` — UHO Lichess opening book used by datagen and `fastchess`.
 - `nets/incumbent.bin` — current promoted network (gen-5); `nets/candidate.bin`
   exists only during a run; `nets/archive/` holds promoted nets.
