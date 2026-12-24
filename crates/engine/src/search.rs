@@ -106,6 +106,8 @@ pub struct Searcher {
     meta_buf: Box<[[u8; MAX_MOVES]; MAX_PLY]>,
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
+    countermove: [[Move; 64]; 64],
+    move_stack: [Move; MAX_PLY],
     root_history: Vec<u64>,
     rep_keys: Vec<u64>,
     rep_used: Vec<u8>,
@@ -151,6 +153,8 @@ impl Searcher {
             meta_buf,
             killers: [[NULL_MOVE; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
+            countermove: [[NULL_MOVE; 64]; 64],
+            move_stack: [NULL_MOVE; MAX_PLY],
             root_history: Vec::new(),
             rep_keys: Vec::new(),
             rep_used: Vec::new(),
@@ -191,6 +195,8 @@ impl Searcher {
         self.tt.clear();
         self.killers = [[NULL_MOVE; 2]; MAX_PLY];
         self.history = [[[0; 64]; 64]; 2];
+        self.countermove = [[NULL_MOVE; 64]; 64];
+        self.move_stack = [NULL_MOVE; MAX_PLY];
         self.root_history.clear();
     }
 
@@ -209,6 +215,7 @@ impl Searcher {
             self.tt.new_search();
         }
         self.killers = [[NULL_MOVE; 2]; MAX_PLY];
+        self.move_stack[0] = NULL_MOVE;
         // Age history slightly to keep ordering fresh between searches.
         for color in &mut self.history {
             for from in color.iter_mut() {
@@ -305,6 +312,7 @@ impl Searcher {
                 meta,
                 tt_move,
                 &self.killers[0],
+                NULL_MOVE,
                 &self.history,
             );
         }
@@ -330,31 +338,70 @@ impl Searcher {
             if self.should_stop_root() {
                 break;
             }
-            let mut alpha = -INF;
-            let mut local_best: Option<Move> = None;
-            let mut local_best_idx = 0usize;
-            let mut local_score = -INF;
+            // Aspiration windows: search around the previous iteration score
+            // and widen on a fail low/high.
+            let mut delta = 30i32;
+            let mut alpha_asp = if depth >= 4 { (best_score - delta).max(-INF) } else { -INF };
+            let mut beta_asp = if depth >= 4 { (best_score + delta).min(INF) } else { INF };
+            let mut local_best: Option<Move>;
+            let mut local_best_idx: usize;
+            let mut local_score: i32;
+            loop {
+                let mut alpha = alpha_asp;
+                let beta = beta_asp;
+                let mut fail_high = false;
+                local_best = None;
+                local_best_idx = 0;
+                local_score = -INF;
 
-            for i in 0..root_count {
-                if self.should_stop_root() {
-                    break;
+                for i in 0..root_count {
+                    if self.should_stop_root() {
+                        break;
+                    }
+                    let mv = self.move_buf[0][i];
+                    let meta = self.meta_buf[0][i];
+                    self.make_move(0, mv, meta);
+                    let score = if i == 0 {
+                        -self.negamax(depth as i32 - 1, -beta, -alpha, 1, true)
+                    } else {
+                        // Principal variation search: null-window scout, then
+                        // re-search at full window if it beats alpha.
+                        let scout = -self.negamax(depth as i32 - 1, -alpha - 1, -alpha, 1, true);
+                        if scout > alpha && !self.aborted {
+                            -self.negamax(depth as i32 - 1, -beta, -alpha, 1, true)
+                        } else {
+                            scout
+                        }
+                    };
+                    self.unmake_move(0);
+                    if self.aborted {
+                        break;
+                    }
+                    if score > local_score {
+                        local_score = score;
+                        local_best = Some(mv);
+                        local_best_idx = i;
+                    }
+                    if score > alpha {
+                        alpha = score;
+                    }
+                    if alpha >= beta {
+                        fail_high = true;
+                        break;
+                    }
                 }
-                let mv = self.move_buf[0][i];
-                let meta = self.meta_buf[0][i];
-                self.make_move(0, mv, meta);
-                let score = -self.negamax(depth as i32 - 1, -INF, -alpha, 1, true);
-                self.unmake_move(0);
+
                 if self.aborted {
                     break;
                 }
-                if score > local_score {
-                    local_score = score;
-                    local_best = Some(mv);
-                    local_best_idx = i;
+                if !fail_high && local_score > alpha_asp {
+                    break;
                 }
-                if score > alpha {
-                    alpha = score;
-                }
+                // Fail low or fail high: widen the window around the result.
+                delta = (delta * 4).max(120);
+                let center = local_score;
+                alpha_asp = if center > -INF { (center - delta).max(-INF) } else { -INF };
+                beta_asp = if center < INF { (center + delta).min(INF) } else { INF };
             }
 
             if self.aborted {
@@ -734,7 +781,7 @@ impl Searcher {
         let is_castle =
             meta_moved(meta) == Piece::King && self.board.colors(us).has(mv.to);
         {
-            let Self { board, board_stack, acc_stack, key_stack, net, tt, .. } = self;
+            let Self { board, board_stack, acc_stack, key_stack, net, tt, move_stack, .. } = self;
             // Read the parent position straight from `board` (still hot in
             // registers/L1) before copying it to the unmake stack; reading it
             // back from the fresh stack copy caused a wide store-forwarding
@@ -743,6 +790,7 @@ impl Searcher {
             board.play_unchecked_known(mv, meta_moved(meta), meta_victim(meta), is_castle);
             let key = board.hash();
             key_stack[ply + 1] = key;
+            move_stack[ply + 1] = mv;
             // Start the child's TT fetch now: the accumulator update below
             // provides latency cover before the child calls `probe`.
             tt.prefetch(key);
@@ -803,6 +851,7 @@ impl Searcher {
         let probe = self.tt.probe(key, ply);
         let tt_move = probe.and_then(|p| unpack_move(p.mv));
         let in_check = !self.board.checkers().is_empty();
+        let is_pv = beta - alpha > 1;
 
         if depth <= 0 {
             return self.qsearch(alpha, beta, ply, tt_move);
@@ -824,10 +873,12 @@ impl Searcher {
             }
         }
 
+        // Static eval, reused by reverse futility and quiet-move futility pruning.
+        let static_eval = if !in_check && depth <= 5 { self.evaluate(ply) } else { -INF };
+
         // Reverse futility pruning (static null move): if a shallow search is
         // already well above beta, trust the static eval instead of searching.
-        if !in_check && depth <= 4 && beta.abs() < MATE_THRESHOLD {
-            let static_eval = self.evaluate(ply);
+        if !in_check && depth <= 5 && beta.abs() < MATE_THRESHOLD {
             if static_eval - 120 * depth >= beta {
                 return static_eval;
             }
@@ -888,11 +939,24 @@ impl Searcher {
         }
 
         let stm = self.board.side_to_move() as usize;
+        let prev_mv = self.move_stack[ply];
+        let counter = if prev_mv == NULL_MOVE {
+            NULL_MOVE
+        } else {
+            self.countermove[prev_mv.from as usize][prev_mv.to as usize]
+        };
         for i in 0..count {
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
-            let score =
-                score_move_meta(stm, mv, meta, tt_move, &self.killers[ply], &self.history);
+            let score = score_move_meta(
+                stm,
+                mv,
+                meta,
+                tt_move,
+                &self.killers[ply],
+                counter,
+                &self.history,
+            );
             self.score_buf[ply][i] = score;
         }
 
@@ -924,25 +988,50 @@ impl Searcher {
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
             let quiet = meta & META_QUIET != 0;
+            let is_tt = Some(mv) == tt_move;
+            let is_killer = mv == self.killers[ply][0] || mv == self.killers[ply][1];
 
-            // Late move reductions: search late quiet moves one (or two) plies
-            // shallower and re-search at full depth if they beat alpha.
-            let mut reduction = 0i32;
-            if depth >= 3 && moves_tried >= 3 && quiet && !in_check {
-                reduction = 1;
-                if depth >= 6 && moves_tried >= 6 {
-                    reduction = 2;
+            // Shallow-depth pruning of quiet moves that cannot raise alpha.
+            if quiet && !in_check && best_score > -MATE_THRESHOLD {
+                // Futility pruning.
+                if depth <= 4 && static_eval + 120 * depth + 60 <= alpha {
+                    continue;
+                }
+                // Late move pruning (non-PV nodes only).
+                if depth <= 3 && !is_pv && moves_tried >= lmp_threshold(depth) {
+                    continue;
                 }
             }
 
+            // Late move reductions: search late quiet moves shallower and
+            // re-search at full depth if they beat alpha.
+            let reduction = if depth >= 3
+                && moves_tried >= 2
+                && quiet
+                && !in_check
+                && !is_tt
+                && !is_killer
+            {
+                lmr(depth, moves_tried, is_pv)
+            } else {
+                0
+            };
+
             self.make_move(ply, mv, meta);
-            let mut score = -self.negamax(depth - 1 - reduction, -beta, -alpha, ply + 1, true);
-            if self.aborted {
-                self.unmake_move(ply);
-                return 0;
-            }
-            if reduction > 0 && score > alpha {
+            let mut score;
+            if moves_tried == 0 {
+                // The first move of a node always gets the full window.
                 score = -self.negamax(depth - 1, -beta, -alpha, ply + 1, true);
+            } else {
+                // Principal variation search: scout with a null window, then
+                // re-search in full when the move beats alpha.
+                score = -self.negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+                if reduction > 0 && score > alpha && !self.aborted {
+                    score = -self.negamax(depth - 1, -alpha - 1, -alpha, ply + 1, true);
+                }
+                if score > alpha && score < beta && !self.aborted {
+                    score = -self.negamax(depth - 1, -beta, -alpha, ply + 1, true);
+                }
             }
             self.unmake_move(ply);
             if self.aborted {
@@ -961,6 +1050,9 @@ impl Searcher {
                         if self.killers[ply][0] != mv {
                             self.killers[ply][1] = self.killers[ply][0];
                             self.killers[ply][0] = mv;
+                        }
+                        if prev_mv != NULL_MOVE {
+                            self.countermove[prev_mv.from as usize][prev_mv.to as usize] = mv;
                         }
                         let bonus = depth * depth;
                         let h = &mut self.history[stm][mv.from as usize][mv.to as usize];
@@ -1004,16 +1096,19 @@ impl Searcher {
 
         let in_check = !self.board.checkers().is_empty();
         let mut best_score;
+        let stand_pat;
         if !in_check {
-            let stand_pat = self.evaluate(ply);
-            if stand_pat >= beta {
-                return stand_pat;
+            let sp = self.evaluate(ply);
+            stand_pat = sp;
+            if sp >= beta {
+                return sp;
             }
-            if stand_pat > alpha {
-                alpha = stand_pat;
+            if sp > alpha {
+                alpha = sp;
             }
-            best_score = stand_pat;
+            best_score = sp;
         } else {
+            stand_pat = -INF;
             best_score = -INF;
         }
 
@@ -1058,6 +1153,12 @@ impl Searcher {
             return best_score;
         }
         let stm = self.board.side_to_move() as usize;
+        let prev_mv = self.move_stack[ply];
+        let counter = if prev_mv == NULL_MOVE {
+            NULL_MOVE
+        } else {
+            self.countermove[prev_mv.from as usize][prev_mv.to as usize]
+        };
         for i in 0..kept {
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
@@ -1067,6 +1168,7 @@ impl Searcher {
                 meta,
                 tt_move,
                 &self.killers[ply],
+                counter,
                 &self.history,
             );
         }
@@ -1090,6 +1192,28 @@ impl Searcher {
 
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
+            if !in_check && mv.promotion.is_none() {
+                let victim = meta_victim(meta);
+                let moved = meta_moved(meta);
+                let is_ep =
+                    moved == Piece::Pawn && mv.from.file() != mv.to.file() && victim.is_none();
+                let gain = match victim {
+                    Some(p) => SEE_VALUES[p as usize],
+                    None if is_ep => SEE_VALUES[Piece::Pawn as usize],
+                    None => 0,
+                };
+                if gain > 0 {
+                    // Delta pruning: even winning the captured piece cannot
+                    // reach alpha.
+                    if stand_pat + gain + 120 <= alpha {
+                        continue;
+                    }
+                    // Static exchange evaluation: skip captures that lose material.
+                    if see(&self.board, mv) < 0 {
+                        continue;
+                    }
+                }
+            }
             self.make_move(ply, mv, meta);
             let score = -self.qsearch(-beta, -alpha, ply + 1, None);
             self.unmake_move(ply);
@@ -1365,6 +1489,7 @@ fn score_move_meta(
     meta: u8,
     tt_move: Option<Move>,
     killers: &[Move; 2],
+    countermove: Move,
     history: &[[[i32; 64]; 64]; 2],
 ) -> i32 {
     if Some(mv) == tt_move {
@@ -1379,6 +1504,9 @@ fn score_move_meta(
         }
         if mv == killers[1] {
             return 890_000;
+        }
+        if mv == countermove {
+            return 880_000;
         }
         return history[stm][mv.from as usize][mv.to as usize];
     }
@@ -1407,12 +1535,161 @@ fn score_move_meta(
     if mv == killers[1] {
         return 890_000;
     }
+    if mv == countermove {
+        return 880_000;
+    }
     history[stm][mv.from as usize][mv.to as usize]
+}
+
+/// Late move reduction as a function of remaining depth and move index.
+/// PV nodes get one ply less reduction.
+#[inline]
+fn lmr(depth: i32, move_num: usize, is_pv: bool) -> i32 {
+    let d = depth.max(1) as f64;
+    let m = move_num.max(1) as f64;
+    let mut r = (0.75 + (d.ln() * m.ln()) / 2.25).round() as i32;
+    if is_pv {
+        r -= 1;
+    }
+    r.clamp(0, depth - 1)
+}
+
+/// Number of moves searched before late-move pruning skips quiet moves at a
+/// given shallow depth (non-PV nodes only).
+#[inline]
+fn lmp_threshold(depth: i32) -> usize {
+    match depth {
+        1 => 4,
+        2 => 7,
+        3 => 12,
+        _ => usize::MAX,
+    }
+}
+
+/// Piece values used by the static exchange evaluation.
+const SEE_VALUES: [i32; 6] = [100, 320, 330, 500, 900, 100_000];
+
+/// Returns the white and black attackers of `sq` with the given occupancy.
+#[inline]
+fn see_attackers(board: &Board, sq: Square, occ: BitBoard) -> (BitBoard, BitBoard) {
+    let white = board.colors(Color::White) & occ;
+    let black = board.colors(Color::Black) & occ;
+    let pawns = board.pieces(Piece::Pawn);
+    let knights = get_knight_moves(sq) & board.pieces(Piece::Knight);
+    let diagonal = (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen))
+        & get_bishop_moves(sq, occ);
+    let straight =
+        (board.pieces(Piece::Rook) | board.pieces(Piece::Queen)) & get_rook_moves(sq, occ);
+    let kings = get_king_moves(sq) & board.pieces(Piece::King);
+    let white_attackers = (get_pawn_attacks(sq, Color::Black) & pawns & white)
+        | ((knights | diagonal | straight | kings) & white);
+    let black_attackers = (get_pawn_attacks(sq, Color::White) & pawns & black)
+        | ((knights | diagonal | straight | kings) & black);
+    (white_attackers, black_attackers)
+}
+
+/// Static exchange evaluation of a capture `mv`: the material gain of the
+/// exchange sequence starting with `mv`, from the mover's point of view.
+fn see(board: &Board, mv: Move) -> i32 {
+    let from = mv.from;
+    let to = mv.to;
+    let us = board.side_to_move();
+    let Some(moved) = board.piece_on(from) else {
+        return 0;
+    };
+    if moved == Piece::King {
+        return 0;
+    }
+    let mut occ = board.occupied() ^ from.bitboard();
+    let mut gain = [0i32; 34];
+    let victim = board.piece_on(to);
+    let is_ep = moved == Piece::Pawn && from.file() != mv.to.file() && victim.is_none();
+    let current_piece = mv.promotion.unwrap_or(moved);
+    gain[0] = if let Some(v) = victim {
+        occ ^= to.bitboard();
+        SEE_VALUES[v as usize]
+    } else if is_ep {
+        let cap_sq = Square::new(to.file(), from.rank());
+        occ ^= cap_sq.bitboard();
+        SEE_VALUES[Piece::Pawn as usize]
+    } else {
+        0
+    };
+    if gain[0] == 0 {
+        return 0;
+    }
+    // Value of the piece currently sitting on `to` (what the next capturer wins).
+    let mut on_to = SEE_VALUES[current_piece as usize];
+    let mut side = !us;
+    let mut d = 0usize;
+    loop {
+        let (w_att, b_att) = see_attackers(board, to, occ);
+        let attackers = if side == Color::White { w_att } else { b_att };
+        if attackers.is_empty() {
+            break;
+        }
+        // Least valuable attacker.
+        let mut chosen = None;
+        for piece in [
+            Piece::Pawn,
+            Piece::Knight,
+            Piece::Bishop,
+            Piece::Rook,
+            Piece::Queen,
+            Piece::King,
+        ] {
+            let bb = attackers & board.colored_pieces(side, piece);
+            if !bb.is_empty() {
+                chosen = Some((bb.into_iter().next().unwrap(), piece));
+                break;
+            }
+        }
+        let Some((sq, piece)) = chosen else { break };
+        if piece == Piece::King {
+            // A king cannot recapture on a defended square.
+            let occ_after = occ ^ sq.bitboard();
+            let (w2, b2) = see_attackers(board, to, occ_after);
+            let opp_attackers = if side == Color::White { b2 } else { w2 };
+            if !opp_attackers.is_empty() {
+                break;
+            }
+        }
+        d += 1;
+        if d >= 32 {
+            break;
+        }
+        gain[d] = -gain[d - 1] + on_to;
+        on_to = SEE_VALUES[piece as usize];
+        occ ^= sq.bitboard();
+        side = !side;
+    }
+    while d > 0 {
+        gain[d - 1] = gain[d - 1].min(-gain[d]);
+        d -= 1;
+    }
+    gain[0]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn see_basic_exchanges() {
+        let case = |fen: &str, uci: &str| -> i32 {
+            let board: Board = fen.parse().unwrap();
+            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
+            see(&board, mv)
+        };
+        // Undefended pawn capture by a rook.
+        assert_eq!(case("k7/8/8/3p4/4R3/8/8/4K3 w - - 0 1", "e4d5"), 100);
+        // Rook takes a pawn defended by a pawn: loses the exchange.
+        assert_eq!(case("k7/8/2p5/3p4/4R3/8/8/4K3 w - - 0 1", "e4d5"), -400);
+        // Pawn takes a knight defended by a pawn: wins a minor.
+        assert_eq!(case("k7/8/2p5/3n4/2P5/8/8/4K3 w - - 0 1", "c4d5"), 220);
+        // Queen takes a pawn defended by a pawn: loses the queen for a pawn.
+        assert_eq!(case("k7/8/2p5/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"), -800);
+    }
 
     #[test]
     fn move_pack_roundtrip() {
