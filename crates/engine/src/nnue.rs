@@ -215,7 +215,7 @@ impl Network {
     }
 
     /// Quantized forward pass matching bullet's reference inference.
-    #[inline]
+    #[inline(always)]
     pub fn evaluate(&self, board: &Board, us: &Accumulator, them: &Accumulator) -> i32 {
         let (weights, bias): (&[i16], i16) = match self {
             Network::Plain(n) => (&n.output_weights, n.output_bias),

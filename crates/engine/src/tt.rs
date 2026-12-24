@@ -87,7 +87,7 @@ impl TranspositionTable {
         (key as usize) & self.mask
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn probe(&self, key: u64, ply: usize) -> Option<TTProbe> {
         let e = self.entries[self.index(key)];
         if e.key != key || e.bound == BOUND_NONE {
@@ -101,7 +101,7 @@ impl TranspositionTable {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn store(&mut self, key: u64, mv: u16, score: i32, depth: i32, bound: u8, ply: usize) {
         let idx = self.index(key);
         let old = self.entries[idx];

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cozy_chess::{Board, Color, File, Move, Piece, Square};
+use cozy_chess::{BitBoard, Board, Color, File, Move, Piece, Square};
 
 use crate::eval::{self, MATERIAL};
 use crate::nnue::{Accumulator, Network, HIDDEN_SIZE};
@@ -98,6 +98,7 @@ pub struct Searcher {
     acc_stack: Box<[[Accumulator; 2]; MAX_PLY]>,
     move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]>,
     score_buf: Box<[[i32; MAX_MOVES]; MAX_PLY]>,
+    meta_buf: Box<[[u8; MAX_MOVES]; MAX_PLY]>,
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
     root_history: Vec<u64>,
@@ -126,6 +127,8 @@ impl Searcher {
         let move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]> = mv.into_boxed_slice().try_into().ok().unwrap();
         let sc: Vec<[i32; MAX_MOVES]> = vec![[0; MAX_MOVES]; MAX_PLY];
         let score_buf: Box<[[i32; MAX_MOVES]; MAX_PLY]> = sc.into_boxed_slice().try_into().ok().unwrap();
+        let mt: Vec<[u8; MAX_MOVES]> = vec![[0; MAX_MOVES]; MAX_PLY];
+        let meta_buf: Box<[[u8; MAX_MOVES]; MAX_PLY]> = mt.into_boxed_slice().try_into().ok().unwrap();
 
         Self {
             tt: TranspositionTable::new(hash_mb),
@@ -139,6 +142,7 @@ impl Searcher {
             acc_stack,
             move_buf,
             score_buf,
+            meta_buf,
             killers: [[NULL_MOVE; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
             root_history: Vec::new(),
@@ -252,11 +256,19 @@ impl Searcher {
         let mut root_count = 0usize;
         {
             let board_ref = &self.board;
+            let their_occ = board_ref.colors(!board_ref.side_to_move());
             let moves = &mut self.move_buf[0];
+            let metas = &mut self.meta_buf[0];
             board_ref.generate_moves(|pm| {
+                let piece = pm.piece;
                 for mv in pm {
                     if root_count < MAX_MOVES {
+                        let victim = victim_piece(board_ref, mv.to, their_occ);
+                        let tactical = victim.is_some()
+                            || mv.promotion.is_some()
+                            || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
                         moves[root_count] = mv;
+                        metas[root_count] = pack_meta(piece, victim, !tactical);
                         root_count += 1;
                     }
                 }
@@ -276,10 +288,17 @@ impl Searcher {
 
         let root_key = self.board.hash();
         let tt_move = self.tt.probe(root_key, 0).and_then(|p| unpack_move(p.mv));
-        let stm = self.board.side_to_move() as usize;
         for i in 0..root_count {
             let mv = self.move_buf[0][i];
-            self.score_buf[0][i] = score_move_impl(&self.board, mv, tt_move, &self.killers[0], &self.history);
+            let meta = self.meta_buf[0][i];
+            self.score_buf[0][i] = score_move_meta(
+                &self.board,
+                mv,
+                meta,
+                tt_move,
+                &self.killers[0],
+                &self.history,
+            );
         }
         // Put TT move / best static move first for iteration 1.
         let mut best_idx = 0;
@@ -291,6 +310,7 @@ impl Searcher {
         if best_idx != 0 {
             self.move_buf[0].swap(0, best_idx);
             self.score_buf[0].swap(0, best_idx);
+            self.meta_buf[0].swap(0, best_idx);
         }
 
         let max_depth = limits.depth.unwrap_or(64).min(64);
@@ -312,7 +332,8 @@ impl Searcher {
                     break;
                 }
                 let mv = self.move_buf[0][i];
-                self.make_move(0, mv);
+                let meta = self.meta_buf[0][i];
+                self.make_move(0, mv, meta);
                 let score = -self.negamax(depth as i32 - 1, -INF, -alpha, 1, true);
                 self.unmake_move(0);
                 if self.aborted {
@@ -344,6 +365,7 @@ impl Searcher {
             // Keep best move at the front across iterations.
             if local_best_idx != 0 {
                 self.move_buf[0].swap(0, local_best_idx);
+                self.meta_buf[0].swap(0, local_best_idx);
             }
             self.tt.store(root_key, pack_move(best_move), best_score, depth as i32, BOUND_EXACT, 0);
 
@@ -376,7 +398,6 @@ impl Searcher {
             if best_score.abs() > MATE_THRESHOLD {
                 break;
             }
-            let _ = stm;
         }
 
         let time_ms = self.elapsed_ms();
@@ -445,25 +466,29 @@ impl Searcher {
         false
     }
 
-    #[inline]
+    #[inline(always)]
     fn evaluate(&self, ply: usize) -> i32 {
-        if let Some(net) = self.net.as_deref() {
-            let stm = self.board.side_to_move() as usize;
-            let acc = &self.acc_stack[ply];
-            let value = net.evaluate(&self.board, &acc[stm], &acc[1 - stm]);
-            #[cfg(test)]
-            if self.verify_eval {
-                let reference = crate::nnue::reference_eval(net, &self.board);
-                assert_eq!(
-                    value, reference,
-                    "incremental eval mismatch at ply {ply} in {}",
-                    self.board
-                );
-            }
-            value
-        } else {
-            eval::evaluate(&self.board)
+        match self.net.as_deref() {
+            Some(net) => self.evaluate_net(net, ply),
+            None => eval::evaluate(&self.board),
         }
+    }
+
+    #[inline(always)]
+    fn evaluate_net(&self, net: &Network, ply: usize) -> i32 {
+        let stm = self.board.side_to_move() as usize;
+        let acc = &self.acc_stack[ply];
+        let value = net.evaluate(&self.board, &acc[stm], &acc[1 - stm]);
+        #[cfg(test)]
+        if self.verify_eval {
+            let reference = crate::nnue::reference_eval(net, &self.board);
+            assert_eq!(
+                value, reference,
+                "incremental eval mismatch at ply {ply} in {}",
+                self.board
+            );
+        }
+        value
     }
 
     fn build_root_rep_set(&mut self) {
@@ -559,6 +584,7 @@ impl Searcher {
         prev: &[Accumulator; 2],
         acc_next: &mut [Accumulator; 2],
         mv: Move,
+        meta: u8,
     ) {
         let Some(net) = net else { return };
 
@@ -570,8 +596,9 @@ impl Searcher {
 
         let us = parent.side_to_move();
         let them = !us;
-        let moved = parent.piece_on(mv.from).expect("move from empty square");
-        let is_castle = parent.color_on(mv.to) == Some(us);
+        let moved = meta_moved(meta);
+        let victim = meta_victim(meta);
+        let is_castle = moved == Piece::King && parent.colors(us).has(mv.to);
 
         if is_castle {
             let (king_file, rook_file) = if mv.from.file() < mv.to.file() {
@@ -589,7 +616,7 @@ impl Searcher {
             add[na] = (us, Piece::Rook, Square::new(rook_file, rank));
             na += 1;
         } else {
-            if let Some(victim) = parent.piece_on(mv.to) {
+            if let Some(victim) = victim {
                 rem[nr] = (them, victim, mv.to);
                 nr += 1;
             } else if moved == Piece::Pawn && mv.from.file() != mv.to.file() {
@@ -685,21 +712,25 @@ impl Searcher {
     }
 
     #[inline]
-    fn make_move(&mut self, ply: usize, mv: Move) {
-        self.board_stack[ply] = self.board.clone();
+    fn make_move(&mut self, ply: usize, mv: Move, meta: u8) {
         {
-            let Self { board_stack, acc_stack, net, .. } = self;
-            let parent = &board_stack[ply];
+            let Self { board, board_stack, acc_stack, net, .. } = self;
             let (before, rest) = acc_stack.split_at_mut(ply + 1);
+            // Read the parent position straight from `board` (still hot in
+            // registers/L1) before copying it to the unmake stack; reading it
+            // back from the fresh stack copy caused a wide store-forwarding
+            // stall on every node.
             Self::update_accumulators(
                 net.as_deref(),
-                parent,
+                board,
                 &before[ply],
                 &mut rest[0],
                 mv,
+                meta,
             );
+            board_stack[ply] = board.clone();
+            board.play_unchecked(mv);
         }
-        self.board.play_unchecked(mv);
         self.key_stack[ply + 1] = self.board.hash();
     }
 
@@ -710,10 +741,11 @@ impl Searcher {
 
     #[inline]
     fn has_non_pawn_material(&self, color: Color) -> bool {
-        !self.board.colored_pieces(color, Piece::Knight).is_empty()
-            || !self.board.colored_pieces(color, Piece::Bishop).is_empty()
-            || !self.board.colored_pieces(color, Piece::Rook).is_empty()
-            || !self.board.colored_pieces(color, Piece::Queen).is_empty()
+        let minor_or_major = self.board.pieces(Piece::Knight)
+            | self.board.pieces(Piece::Bishop)
+            | self.board.pieces(Piece::Rook)
+            | self.board.pieces(Piece::Queen);
+        !(self.board.colors(color) & minor_or_major).is_empty()
     }
 
     fn negamax(
@@ -738,7 +770,7 @@ impl Searcher {
             return 0;
         }
 
-        let key = self.board.hash();
+        let key = self.key_stack[ply];
         let probe = self.tt.probe(key, ply);
         let tt_move = probe.and_then(|p| unpack_move(p.mv));
         let in_check = !self.board.checkers().is_empty();
@@ -801,11 +833,19 @@ impl Searcher {
         let mut count = 0usize;
         {
             let board = &self.board;
+            let their_occ = board.colors(!board.side_to_move());
             let moves = &mut self.move_buf[ply];
+            let metas = &mut self.meta_buf[ply];
             board.generate_moves(|pm| {
+                let piece = pm.piece;
                 for mv in pm {
                     if count < MAX_MOVES {
+                        let victim = victim_piece(board, mv.to, their_occ);
+                        let tactical = victim.is_some()
+                            || mv.promotion.is_some()
+                            || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
                         moves[count] = mv;
+                        metas[count] = pack_meta(piece, victim, !tactical);
                         count += 1;
                     }
                 }
@@ -818,7 +858,9 @@ impl Searcher {
 
         for i in 0..count {
             let mv = self.move_buf[ply][i];
-            let score = score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
+            let meta = self.meta_buf[ply][i];
+            let score =
+                score_move_meta(&self.board, mv, meta, tt_move, &self.killers[ply], &self.history);
             self.score_buf[ply][i] = score;
         }
 
@@ -839,10 +881,12 @@ impl Searcher {
             if best_i != i {
                 self.move_buf[ply].swap(i, best_i);
                 self.score_buf[ply].swap(i, best_i);
+                self.meta_buf[ply].swap(i, best_i);
             }
 
             let mv = self.move_buf[ply][i];
-            let quiet = is_quiet_move(&self.board, mv);
+            let meta = self.meta_buf[ply][i];
+            let quiet = meta & META_QUIET != 0;
 
             // Late move reductions: search late quiet moves one (or two) plies
             // shallower and re-search at full depth if they beat alpha.
@@ -854,7 +898,7 @@ impl Searcher {
                 }
             }
 
-            self.make_move(ply, mv);
+            self.make_move(ply, mv, meta);
             let mut score = -self.negamax(depth - 1 - reduction, -beta, -alpha, ply + 1, true);
             if self.aborted {
                 self.unmake_move(ply);
@@ -935,45 +979,51 @@ impl Searcher {
         let mut count = 0usize;
         {
             let board = &self.board;
+            let their_occ = board.colors(!board.side_to_move());
             let moves = &mut self.move_buf[ply];
+            let metas = &mut self.meta_buf[ply];
             board.generate_moves(|pm| {
+                let piece = pm.piece;
                 for mv in pm {
                     if count < MAX_MOVES {
-                        moves[count] = mv;
-                        count += 1;
+                        let is_capture = their_occ.has(mv.to);
+                        let is_ep = piece == Piece::Pawn && mv.from.file() != mv.to.file();
+                        if in_check || is_capture || is_ep || mv.promotion.is_some() {
+                            let victim = if is_capture {
+                                victim_piece_occupied(board, mv.to)
+                            } else {
+                                None
+                            };
+                            moves[count] = mv;
+                            metas[count] = pack_meta(piece, victim, false);
+                            count += 1;
+                        }
                     }
                 }
                 false
             });
         }
 
-        // Filter to tactical moves unless in check.
-        let mut kept = 0usize;
-        if in_check {
-            for i in 0..count {
-                let mv = self.move_buf[ply][i];
-                self.score_buf[ply][i] =
-                    score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
-            }
-            kept = count;
-        } else {
-            for i in 0..count {
-                let mv = self.move_buf[ply][i];
-                if is_tactical_move(&self.board, mv) {
-                    let score =
-                        score_move_impl(&self.board, mv, tt_move, &self.killers[ply], &self.history);
-                    self.move_buf[ply][kept] = mv;
-                    self.score_buf[ply][kept] = score;
-                    kept += 1;
-                }
-            }
-        }
-
+        // Tactical-only filtering happened during move generation above so
+        // quiet moves never pay for victim lookup / metadata packing.
+        let kept = count;
         if kept == 0 {
             if in_check {
                 return -MATE_SCORE + ply as i32;
             }
             return best_score;
+        }
+        for i in 0..kept {
+            let mv = self.move_buf[ply][i];
+            let meta = self.meta_buf[ply][i];
+            self.score_buf[ply][i] = score_move_meta(
+                &self.board,
+                mv,
+                meta,
+                tt_move,
+                &self.killers[ply],
+                &self.history,
+            );
         }
 
         for i in 0..kept {
@@ -986,10 +1036,12 @@ impl Searcher {
             if best_i != i {
                 self.move_buf[ply].swap(i, best_i);
                 self.score_buf[ply].swap(i, best_i);
+                self.meta_buf[ply].swap(i, best_i);
             }
 
             let mv = self.move_buf[ply][i];
-            self.make_move(ply, mv);
+            let meta = self.meta_buf[ply][i];
+            self.make_move(ply, mv, meta);
             let score = -self.qsearch(-beta, -alpha, ply + 1, None);
             self.unmake_move(ply);
             if self.aborted {
@@ -1022,29 +1074,77 @@ fn format_score(score: i32) -> String {
     }
 }
 
-#[inline]
-fn is_tactical_move(board: &Board, mv: Move) -> bool {
-    if mv.promotion.is_some() {
-        return true;
-    }
-    let stm = board.side_to_move();
-    if board.color_on(mv.to) == Some(!stm) {
-        return true;
-    }
-    // En passant: pawn moving diagonally to an empty square.
-    let moved = board.piece_on(mv.from);
-    moved == Some(Piece::Pawn) && mv.from.file() != mv.to.file()
+const META_QUIET: u8 = 0x80;
+
+#[inline(always)]
+fn pack_meta(moved: Piece, victim: Option<Piece>, quiet: bool) -> u8 {
+    let victim_bits = victim.map_or(0, |p| p as u8 + 1);
+    (moved as u8) | (victim_bits << 3) | if quiet { META_QUIET } else { 0 }
 }
 
-#[inline]
-fn is_quiet_move(board: &Board, mv: Move) -> bool {
-    !is_tactical_move(board, mv)
+#[inline(always)]
+fn meta_moved(meta: u8) -> Piece {
+    match meta & 7 {
+        0 => Piece::Pawn,
+        1 => Piece::Knight,
+        2 => Piece::Bishop,
+        3 => Piece::Rook,
+        4 => Piece::Queen,
+        5 => Piece::King,
+        _ => unreachable!("invalid moved piece metadata"),
+    }
 }
 
-#[inline]
-fn score_move_impl(
+#[inline(always)]
+fn meta_victim(meta: u8) -> Option<Piece> {
+    match (meta >> 3) & 7 {
+        0 => None,
+        1 => Some(Piece::Pawn),
+        2 => Some(Piece::Knight),
+        3 => Some(Piece::Bishop),
+        4 => Some(Piece::Rook),
+        5 => Some(Piece::Queen),
+        6 => Some(Piece::King),
+        _ => unreachable!("invalid victim piece metadata"),
+    }
+}
+
+/// Identifies the piece on an occupied square without the linear
+/// `Piece::ALL` scan of `Board::piece_on`.
+#[inline(always)]
+fn victim_piece_occupied(board: &Board, to: Square) -> Option<Piece> {
+    if board.pieces(Piece::Pawn).has(to) {
+        Some(Piece::Pawn)
+    } else if board.pieces(Piece::Knight).has(to) {
+        Some(Piece::Knight)
+    } else if board.pieces(Piece::Bishop).has(to) {
+        Some(Piece::Bishop)
+    } else if board.pieces(Piece::Rook).has(to) {
+        Some(Piece::Rook)
+    } else if board.pieces(Piece::Queen).has(to) {
+        Some(Piece::Queen)
+    } else {
+        debug_assert!(board.pieces(Piece::King).has(to));
+        Some(Piece::King)
+    }
+}
+
+/// Returns the captured piece on `to`, skipping the half-dozen bitboard
+/// probes of `Board::piece_on` for the common quiet-move case. The caller
+/// already knows the opponent's occupancy mask.
+#[inline(always)]
+fn victim_piece(board: &Board, to: Square, their_occ: BitBoard) -> Option<Piece> {
+    if !their_occ.has(to) {
+        return None;
+    }
+    victim_piece_occupied(board, to)
+}
+
+#[inline(always)]
+fn score_move_meta(
     board: &Board,
     mv: Move,
+    meta: u8,
     tt_move: Option<Move>,
     killers: &[Move; 2],
     history: &[[[i32; 64]; 64]; 2],
@@ -1052,13 +1152,11 @@ fn score_move_impl(
     if Some(mv) == tt_move {
         return 2_000_000;
     }
-    let stm = board.side_to_move();
-    let moved = match board.piece_on(mv.from) {
-        Some(p) => p,
-        None => return 0,
-    };
-    let victim = board.piece_on(mv.to).filter(|_| board.color_on(mv.to) == Some(!stm));
-    let is_ep = moved == Piece::Pawn && mv.from.file() != mv.to.file() && victim.is_none();
+    let moved = meta_moved(meta);
+    let victim = meta_victim(meta);
+    let is_ep = moved == Piece::Pawn
+        && mv.from.file() != mv.to.file()
+        && victim.is_none();
     let victim_value = if is_ep {
         MATERIAL[Piece::Pawn as usize]
     } else {
@@ -1079,7 +1177,8 @@ fn score_move_impl(
     if mv == killers[1] {
         return 890_000;
     }
-    history[stm as usize][mv.from as usize][mv.to as usize].clamp(-900_000, 800_000)
+    let stm = board.side_to_move() as usize;
+    history[stm][mv.from as usize][mv.to as usize].clamp(-900_000, 800_000)
 }
 
 #[cfg(test)]
@@ -1135,6 +1234,12 @@ mod tests {
             for uci in line {
                 let mv = cozy_chess::util::parse_uci_move(&s.board, uci).unwrap();
                 let parent = s.board.clone();
+                let piece = parent.piece_on(mv.from).unwrap();
+                let victim = victim_piece(&parent, mv.to, parent.colors(!parent.side_to_move()));
+                let tactical = victim.is_some()
+                    || mv.promotion.is_some()
+                    || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
+                let meta = pack_meta(piece, victim, !tactical);
                 let mut next = [Accumulator::default(); 2];
                 Searcher::update_accumulators(
                     s.net.as_deref(),
@@ -1142,6 +1247,7 @@ mod tests {
                     &s.acc_stack[0],
                     &mut next,
                     mv,
+                    meta,
                 );
                 s.acc_stack[1] = next;
                 s.board.play_unchecked(mv);
