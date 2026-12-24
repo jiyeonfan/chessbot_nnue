@@ -15,7 +15,7 @@ use cozy_chess::{
 };
 
 use crate::eval::{self, MATERIAL};
-use crate::nnue::{Accumulator, Network, HIDDEN_SIZE};
+use crate::nnue::{Accumulator, AccumulatorLarge, Network, HIDDEN_SIZE, HIDDEN_SIZE_LARGE};
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
 };
@@ -101,6 +101,7 @@ pub struct Searcher {
     board_stack: Box<[Board; MAX_PLY]>,
     key_stack: [u64; MAX_PLY],
     acc_stack: Box<[[Accumulator; 2]; MAX_PLY]>,
+    acc_stack_large: Box<[[AccumulatorLarge; 2]; MAX_PLY]>,
     move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]>,
     score_buf: Box<[[i32; MAX_MOVES]; MAX_PLY]>,
     meta_buf: Box<[[u8; MAX_MOVES]; MAX_PLY]>,
@@ -130,6 +131,9 @@ impl Searcher {
         let board_stack: Box<[Board; MAX_PLY]> = boards.into_boxed_slice().try_into().ok().unwrap();
         let acc: Vec<[Accumulator; 2]> = vec![[Accumulator::default(); 2]; MAX_PLY];
         let acc_stack: Box<[[Accumulator; 2]; MAX_PLY]> = acc.into_boxed_slice().try_into().ok().unwrap();
+        let acc_l: Vec<[AccumulatorLarge; 2]> = vec![[AccumulatorLarge::default(); 2]; MAX_PLY];
+        let acc_stack_large: Box<[[AccumulatorLarge; 2]; MAX_PLY]> =
+            acc_l.into_boxed_slice().try_into().ok().unwrap();
         let mv: Vec<[Move; MAX_MOVES]> = vec![[NULL_MOVE; MAX_MOVES]; MAX_PLY];
         let move_buf: Box<[[Move; MAX_MOVES]; MAX_PLY]> = mv.into_boxed_slice().try_into().ok().unwrap();
         let sc: Vec<[i32; MAX_MOVES]> = vec![[0; MAX_MOVES]; MAX_PLY];
@@ -148,6 +152,7 @@ impl Searcher {
             board_stack,
             key_stack: [0; MAX_PLY],
             acc_stack,
+            acc_stack_large,
             move_buf,
             score_buf,
             meta_buf,
@@ -232,8 +237,13 @@ impl Searcher {
         self.board_stack[0] = board.clone();
         self.key_stack[0] = board.hash();
         self.acc_stack[0] = [Accumulator::default(); 2];
+        self.acc_stack_large[0] = [AccumulatorLarge::default(); 2];
         if let Some(net) = self.net.as_deref() {
-            net.init_accumulators(&self.board, &mut self.acc_stack[0]);
+            if net.is_large() {
+                net.init_accumulators_large(&self.board, &mut self.acc_stack_large[0]);
+            } else {
+                net.init_accumulators(&self.board, &mut self.acc_stack[0]);
+            }
         }
 
         // Time management.
@@ -532,6 +542,27 @@ impl Searcher {
     #[inline(always)]
     fn evaluate_net(&self, net: &Network, ply: usize) -> i32 {
         let stm = self.board.side_to_move() as usize;
+        if net.is_large() {
+            let acc = &self.acc_stack_large[ply];
+            #[cfg(target_feature = "avx2")]
+            let value = if self.fast_eval {
+                net.evaluate_fast_large(&acc[stm], &acc[1 - stm])
+            } else {
+                net.evaluate_large(&acc[stm], &acc[1 - stm])
+            };
+            #[cfg(not(target_feature = "avx2"))]
+            let value = net.evaluate_large(&acc[stm], &acc[1 - stm]);
+            #[cfg(test)]
+            if self.verify_eval {
+                let reference = crate::nnue::reference_eval(net, &self.board);
+                assert_eq!(
+                    value, reference,
+                    "incremental large eval mismatch at ply {ply} in {}",
+                    self.board
+                );
+            }
+            return value;
+        }
         let acc = &self.acc_stack[ply];
         #[cfg(target_feature = "avx2")]
         let value = if self.fast_eval {
@@ -783,13 +814,132 @@ impl Searcher {
         }
     }
 
+    /// Incremental accumulator update for the 256-wide plain network.
+    #[inline]
+    fn update_accumulators_large(
+        weights: &[AccumulatorLarge],
+        us: Color,
+        is_castle: bool,
+        prev: &[AccumulatorLarge; 2],
+        acc_next: &mut [AccumulatorLarge; 2],
+        mv: Move,
+        meta: u8,
+    ) {
+        let mut rem = [(Color::White, Piece::Pawn, Square::A1); 2];
+        let mut add = [(Color::White, Piece::Pawn, Square::A1); 2];
+        let mut nr = 0usize;
+        let mut na = 0usize;
+
+        let them = !us;
+        let moved = meta_moved(meta);
+        let victim = meta_victim(meta);
+
+        if is_castle {
+            let (king_file, rook_file) = if mv.from.file() < mv.to.file() {
+                (File::G, File::F)
+            } else {
+                (File::C, File::D)
+            };
+            let rank = mv.from.rank();
+            rem[nr] = (us, Piece::King, mv.from);
+            nr += 1;
+            add[na] = (us, Piece::King, Square::new(king_file, rank));
+            na += 1;
+            rem[nr] = (us, Piece::Rook, mv.to);
+            nr += 1;
+            add[na] = (us, Piece::Rook, Square::new(rook_file, rank));
+            na += 1;
+        } else {
+            if let Some(victim) = victim {
+                rem[nr] = (them, victim, mv.to);
+                nr += 1;
+            } else if moved == Piece::Pawn && mv.from.file() != mv.to.file() {
+                let captured_sq = Square::new(mv.to.file(), mv.from.rank());
+                rem[nr] = (them, Piece::Pawn, captured_sq);
+                nr += 1;
+            }
+            let placed = mv.promotion.unwrap_or(moved);
+            rem[nr] = (us, moved, mv.from);
+            nr += 1;
+            add[na] = (us, placed, mv.to);
+            na += 1;
+        }
+
+        for perspective in [Color::White, Color::Black] {
+            let p = perspective as usize;
+            let r0 = Network::feature_index(perspective, rem[0].0 == perspective, rem[0].1, rem[0].2);
+            let a0 = Network::feature_index(perspective, add[0].0 == perspective, add[0].1, add[0].2);
+            let r1 = if nr > 1 {
+                Network::feature_index(perspective, rem[1].0 == perspective, rem[1].1, rem[1].2)
+            } else {
+                0
+            };
+            let a1 = if na > 1 {
+                Network::feature_index(perspective, add[1].0 == perspective, add[1].1, add[1].2)
+            } else {
+                0
+            };
+            let src = &prev[p].vals;
+            let dst = &mut acc_next[p].vals;
+            let wr0 = &weights[r0].vals;
+            let wa0 = &weights[a0].vals;
+            match (nr, na) {
+                (1, 1) => {
+                    for i in 0..HIDDEN_SIZE_LARGE {
+                        dst[i] = src[i].wrapping_sub(wr0[i]).wrapping_add(wa0[i]);
+                    }
+                }
+                (2, 1) => {
+                    let wr1 = &weights[r1].vals;
+                    for i in 0..HIDDEN_SIZE_LARGE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_sub(wr1[i])
+                            .wrapping_add(wa0[i]);
+                    }
+                }
+                (1, 2) => {
+                    let wa1 = &weights[a1].vals;
+                    for i in 0..HIDDEN_SIZE_LARGE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_add(wa0[i])
+                            .wrapping_add(wa1[i]);
+                    }
+                }
+                (2, 2) => {
+                    let wr1 = &weights[r1].vals;
+                    let wa1 = &weights[a1].vals;
+                    for i in 0..HIDDEN_SIZE_LARGE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_sub(wr1[i])
+                            .wrapping_add(wa0[i])
+                            .wrapping_add(wa1[i]);
+                    }
+                }
+                _ => unreachable!("unexpected feature change count"),
+            }
+        }
+    }
+
     #[inline]
     fn make_move(&mut self, ply: usize, mv: Move, meta: u8) {
         let us = self.board.side_to_move();
         let is_castle =
             meta_moved(meta) == Piece::King && self.board.colors(us).has(mv.to);
         {
-            let Self { board, board_stack, acc_stack, key_stack, net, tt, move_stack, .. } = self;
+            let Self {
+                board,
+                board_stack,
+                acc_stack,
+                acc_stack_large,
+                key_stack,
+                net,
+                tt,
+                move_stack,
+                ..
+            } = self;
             // Read the parent position straight from `board` (still hot in
             // registers/L1) before copying it to the unmake stack; reading it
             // back from the fresh stack copy caused a wide store-forwarding
@@ -802,17 +952,30 @@ impl Searcher {
             // Start the child's TT fetch now: the accumulator update below
             // provides latency cover before the child calls `probe`.
             tt.prefetch(key);
-            let (before, rest) = acc_stack.split_at_mut(ply + 1);
-            Self::update_accumulators(
-                net.as_deref(),
-                board,
-                us,
-                is_castle,
-                &before[ply],
-                &mut rest[0],
-                mv,
-                meta,
-            );
+            if let Some(Network::PlainLarge(n)) = net.as_deref() {
+                let (before_l, rest_l) = acc_stack_large.split_at_mut(ply + 1);
+                Self::update_accumulators_large(
+                    &n.feature_weights,
+                    us,
+                    is_castle,
+                    &before_l[ply],
+                    &mut rest_l[0],
+                    mv,
+                    meta,
+                );
+            } else {
+                let (before, rest) = acc_stack.split_at_mut(ply + 1);
+                Self::update_accumulators(
+                    net.as_deref(),
+                    board,
+                    us,
+                    is_castle,
+                    &before[ply],
+                    &mut rest[0],
+                    mv,
+                    meta,
+                );
+            }
         }
     }
 
@@ -905,6 +1068,7 @@ impl Searcher {
             if let Some(null_board) = self.board.null_move() {
                 self.board_stack[ply] = self.board.clone();
                 self.acc_stack[ply + 1] = self.acc_stack[ply];
+                self.acc_stack_large[ply + 1] = self.acc_stack_large[ply];
                 self.board = null_board;
                 let null_key = self.board.hash();
                 self.key_stack[ply + 1] = null_key;
@@ -1826,6 +1990,34 @@ mod tests {
             "r1bq1rk1/pp2n1pp/4pp2/4n3/2Q5/PP2P1P1/1B3PBP/R3K1NR w KQ - 1 16",
             "2kr1b1r/ppp2pp1/2n4p/4pb2/2P4P/PPNnB1P1/5PBN/R4RK1 b - - 0 16",
             "r1b1k2r/1pp2ppp/1bn1p3/pBq3B1/P1NnQ3/2NP4/1PP3PP/R2K3R w kq - 14 16",
+        ];
+        for fen in fens {
+            let board: Board = fen.parse().unwrap();
+            let limits = SearchLimits {
+                depth: Some(4),
+                nodes: Some(6000),
+                ..Default::default()
+            };
+            let res = s.search(&board, &[], &limits);
+            assert!(res.best_move.is_some(), "no move for {fen}");
+            s.clear_state();
+        }
+    }
+
+    #[test]
+    fn search_eval_matches_reference_plain_large() {
+        use crate::nnue::tests::synthetic_network_large;
+
+        let net = Arc::new(synthetic_network_large(991));
+        let mut s = Searcher::new(4);
+        s.set_network(Some(Arc::clone(&net)));
+        s.verify_eval = true;
+
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
         ];
         for fen in fens {
             let board: Board = fen.parse().unwrap();

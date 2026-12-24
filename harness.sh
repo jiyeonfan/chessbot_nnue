@@ -73,6 +73,7 @@ FILTER_CHECK="${HARNESS_FILTER_CHECK:-1}"
 FILTER_TACTICAL="${HARNESS_FILTER_TACTICAL:-1}"
 # Optional alternative architectures: 10 king-bucket inputs (needs more data
 # / tuning; see docs/RESULTS.md) and 8 material output buckets.
+HIDDEN="${HARNESS_HIDDEN:-256}"
 INPUT_BUCKETS="${HARNESS_INPUT_BUCKETS:-0}"
 OUTPUT_BUCKETS="${HARNESS_OUTPUT_BUCKETS:-1}"
 if [ "$INPUT_BUCKETS" = "1" ]; then
@@ -203,7 +204,7 @@ if [ "$SWA" = "1" ] && [ "$INPUT_BUCKETS" != "1" ] && [ "$OUTPUT_BUCKETS" = "1" 
   swa_active=1
   train_extra+=(--save-rate "$SWA_SAVE_RATE")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
@@ -225,6 +226,7 @@ log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$T
   --loss "$LOSS" \
   --loss-pow "$LOSS_POW" \
   --loss-asym "$LOSS_ASYM" \
+  --hidden "$HIDDEN" \
   --input-buckets "$INPUT_BUCKETS" \
   --output-buckets "$OUTPUT_BUCKETS" \
   "${train_extra[@]}" >>"$GEN_LOG" 2>&1

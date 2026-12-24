@@ -22,6 +22,8 @@ use std::sync::Arc;
 use cozy_chess::{Board, Color, Piece, Square};
 
 pub const HIDDEN_SIZE: usize = 128;
+/// Hidden width of the optional wider plain network.
+pub const HIDDEN_SIZE_LARGE: usize = 256;
 pub const SCALE: i32 = 400;
 pub const QA: i16 = 255;
 pub const QB: i16 = 64;
@@ -84,6 +86,28 @@ impl Default for Accumulator {
     }
 }
 
+/// 256-wide accumulator for the optional wider plain network.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct AccumulatorLarge {
+    pub vals: [i16; HIDDEN_SIZE_LARGE],
+}
+
+impl AccumulatorLarge {
+    #[inline(always)]
+    pub fn add_row(&mut self, row: &[i16; HIDDEN_SIZE_LARGE]) {
+        for (dst, src) in self.vals.iter_mut().zip(row.iter()) {
+            *dst = dst.wrapping_add(*src);
+        }
+    }
+}
+
+impl Default for AccumulatorLarge {
+    fn default() -> Self {
+        Self { vals: [0; HIDDEN_SIZE_LARGE] }
+    }
+}
+
 /// Plain single-output network saved by bullet (`quantised.bin`).
 #[repr(C, align(64))]
 pub struct NetworkPlain {
@@ -120,12 +144,23 @@ pub struct NetworkInputBucketed {
     pub output_bias: [i16; OUTPUT_BUCKETS],
 }
 
+/// Wider plain network `(768 -> 256) x 2 -> 1`.
+#[repr(C, align(64))]
+pub struct NetworkPlainLarge {
+    pub feature_weights: [AccumulatorLarge; INPUTS],
+    pub feature_bias: AccumulatorLarge,
+    pub output_weights: [i16; 2 * HIDDEN_SIZE_LARGE],
+    pub output_bias: i16,
+}
+
 /// Loaded quantized network, auto-detected from file size.
 pub enum Network {
     Plain(NetworkPlain),
     Bucketed(NetworkBucketed),
     /// Boxed because the 1.97 MB struct would otherwise blow small thread stacks.
     InputBucketed(Box<NetworkInputBucketed>),
+    /// Boxed 256-wide plain network (~395 KB struct).
+    PlainLarge(Box<NetworkPlainLarge>),
 }
 
 /// Exactly matches the size of bullet's 64-byte padded plain `quantised.bin`.
@@ -134,10 +169,13 @@ pub const NETWORK_SIZE: usize = std::mem::size_of::<NetworkPlain>();
 pub const NETWORK_SIZE_BUCKETED: usize = std::mem::size_of::<NetworkBucketed>();
 /// Size of bullet's padded 10-input-bucket + 8-output-bucket `quantised.bin`.
 pub const NETWORK_SIZE_INPUT_BUCKETED: usize = std::mem::size_of::<NetworkInputBucketed>();
+/// Size of the padded 256-wide plain `quantised.bin`.
+pub const NETWORK_SIZE_LARGE: usize = std::mem::size_of::<NetworkPlainLarge>();
 
 const _: () = assert!(NETWORK_SIZE == 197_440);
 const _: () = assert!(NETWORK_SIZE_BUCKETED == 201_024);
 const _: () = assert!(NETWORK_SIZE_INPUT_BUCKETED == 1_970_496);
+const _: () = assert!(NETWORK_SIZE_LARGE == 394_816);
 
 fn load_struct<T>(bytes: &[u8], label: &str) -> Result<T, String> {
     let layout = Layout::new::<T>();
@@ -196,7 +234,10 @@ impl Network {
     /// Copies a quantized buffer into a 64-byte aligned network.
     /// The architecture is detected from the padded buffer size.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() >= NETWORK_SIZE_INPUT_BUCKETED {
+        if bytes.len() >= NETWORK_SIZE_LARGE && bytes.len() < NETWORK_SIZE_INPUT_BUCKETED {
+            load_struct_boxed::<NetworkPlainLarge>(bytes, "EvalFile (plain 256)")
+                .map(Network::PlainLarge)
+        } else if bytes.len() >= NETWORK_SIZE_INPUT_BUCKETED {
             load_struct_boxed::<NetworkInputBucketed>(bytes, "EvalFile (input-bucketed)")
                 .map(Network::InputBucketed)
         } else if bytes.len() >= NETWORK_SIZE_BUCKETED {
@@ -216,9 +257,24 @@ impl Network {
     #[inline]
     pub fn output_buckets(&self) -> usize {
         match self {
-            Network::Plain(_) => 1,
+            Network::Plain(_) | Network::PlainLarge(_) => 1,
             Network::Bucketed(_) | Network::InputBucketed(_) => OUTPUT_BUCKETS,
         }
+    }
+
+    /// Hidden-layer width of this architecture (128 or 256).
+    #[inline]
+    pub fn hidden_size(&self) -> usize {
+        match self {
+            Network::PlainLarge(_) => HIDDEN_SIZE_LARGE,
+            _ => HIDDEN_SIZE,
+        }
+    }
+
+    /// True for the 256-wide plain network.
+    #[inline]
+    pub fn is_large(&self) -> bool {
+        matches!(self, Network::PlainLarge(_))
     }
 
     /// True for king-bucketed input features (`ChessBucketsMirrored`).
@@ -233,6 +289,7 @@ impl Network {
             Network::Plain(n) => &n.feature_weights,
             Network::Bucketed(n) => &n.feature_weights,
             Network::InputBucketed(n) => &n.feature_weights,
+            Network::PlainLarge(_) => &[],
         }
     }
 
@@ -242,7 +299,61 @@ impl Network {
             Network::Plain(n) => &n.feature_bias,
             Network::Bucketed(n) => &n.feature_bias,
             Network::InputBucketed(n) => &n.feature_bias,
+            Network::PlainLarge(_) => panic!("PlainLarge has no 128-wide accumulator"),
         }
+    }
+
+    /// Builds both 256-wide perspective accumulators from scratch for `board`.
+    #[inline]
+    pub fn init_accumulators_large(&self, board: &Board, out: &mut [AccumulatorLarge; 2]) {
+        let Network::PlainLarge(n) = self else { return };
+        for perspective in [Color::White, Color::Black] {
+            let mut acc = n.feature_bias;
+            for color in [Color::White, Color::Black] {
+                let own = color == perspective;
+                for piece in [
+                    Piece::Pawn,
+                    Piece::Knight,
+                    Piece::Bishop,
+                    Piece::Rook,
+                    Piece::Queen,
+                    Piece::King,
+                ] {
+                    for sq in board.colored_pieces(color, piece) {
+                        let idx = Self::feature_index(perspective, own, piece, sq);
+                        acc.add_row(&n.feature_weights[idx].vals);
+                    }
+                }
+            }
+            out[perspective as usize] = acc;
+        }
+    }
+
+    /// Quantized forward pass for the 256-wide plain network.
+    #[inline(always)]
+    pub fn evaluate_large(&self, us: &AccumulatorLarge, them: &AccumulatorLarge) -> i32 {
+        let Network::PlainLarge(n) = self else { unreachable!() };
+        let mut output: i32 = 0;
+        for (&input, &weight) in us.vals.iter().zip(n.output_weights[..HIDDEN_SIZE_LARGE].iter()) {
+            output += screlu(input) * i32::from(weight);
+        }
+        for (&input, &weight) in them.vals.iter().zip(n.output_weights[HIDDEN_SIZE_LARGE..].iter()) {
+            output += screlu(input) * i32::from(weight);
+        }
+        finish_eval(output, n.output_bias)
+    }
+
+    /// AVX2 forward pass for the 256-wide plain network.
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    pub fn evaluate_fast_large(&self, us: &AccumulatorLarge, them: &AccumulatorLarge) -> i32 {
+        let Network::PlainLarge(n) = self else { unreachable!() };
+        let mut output = dot_screlu_avx2(&us.vals, &n.output_weights[..HIDDEN_SIZE_LARGE]);
+        output = output.wrapping_add(dot_screlu_avx2(
+            &them.vals,
+            &n.output_weights[HIDDEN_SIZE_LARGE..],
+        ));
+        finish_eval(output, n.output_bias)
     }
 
     /// King-bucket index and horizontal-flip mask for `perspective`, matching
@@ -332,6 +443,7 @@ impl Network {
                 let start = bucket * 2 * HIDDEN_SIZE;
                 (&n.output_weights[start..start + 2 * HIDDEN_SIZE], n.output_bias[bucket])
             }
+            Network::PlainLarge(n) => (&n.output_weights, n.output_bias),
         }
     }
 
@@ -347,6 +459,7 @@ impl Network {
                 Network::Plain(n) => &n.output_weights,
                 Network::Bucketed(n) => &n.output_weights,
                 Network::InputBucketed(n) => &n.output_weights,
+                Network::PlainLarge(n) => &n.output_weights,
             };
             weights.iter().all(|&w| (-128..=128).contains(&w))
         }
@@ -395,19 +508,21 @@ fn finish_eval(output: i32, bias: i16) -> i32 {
 
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-fn dot_screlu_avx2(vals: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i32 {
+fn dot_screlu_avx2(vals: &[i16], weights: &[i16]) -> i32 {
     use std::arch::x86_64::*;
-    debug_assert_eq!(weights.len(), HIDDEN_SIZE);
-    // SAFETY: AVX2 is enabled at compile time, both slices have HIDDEN_SIZE
-    // elements, and `_mm256_loadu_si256` accepts unaligned addresses.
+    debug_assert_eq!(weights.len(), vals.len());
+    debug_assert_eq!(vals.len() % 16, 0);
+    // SAFETY: AVX2 is enabled at compile time, both slices have the same
+    // multiple-of-16 length, and `_mm256_loadu_si256` accepts unaligned addresses.
     unsafe {
         let zero = _mm256_setzero_si256();
         let qa = _mm256_set1_epi16(QA);
         let mut sum = _mm256_setzero_si256();
         let vals_ptr = vals.as_ptr();
         let weights_ptr = weights.as_ptr();
+        let n = vals.len();
         let mut i = 0usize;
-        while i < HIDDEN_SIZE {
+        while i < n {
             let x = _mm256_loadu_si256(vals_ptr.add(i) as *const __m256i);
             let w = _mm256_loadu_si256(weights_ptr.add(i) as *const __m256i);
             let y = _mm256_min_epi16(qa, _mm256_max_epi16(zero, x));
@@ -442,9 +557,14 @@ fn screlu(x: i16) -> i32 {
 /// Reference evaluation computed from scratch from `board` rather than from
 /// incremental accumulators. Used in parity/consistency tests.
 pub fn reference_eval(net: &Network, board: &Board) -> i32 {
+    let stm = board.side_to_move() as usize;
+    if net.is_large() {
+        let mut acc = [AccumulatorLarge::default(); 2];
+        net.init_accumulators_large(board, &mut acc);
+        return net.evaluate_large(&acc[stm], &acc[1 - stm]);
+    }
     let mut acc = [Accumulator::default(); 2];
     net.init_accumulators(board, &mut acc);
-    let stm = board.side_to_move() as usize;
     net.evaluate(board, &acc[stm], &acc[1 - stm])
 }
 
@@ -553,6 +673,37 @@ pub(crate) mod tests {
         Network::from_bytes(&buf).unwrap()
     }
 
+    /// Deterministic synthetic 256-wide plain network.
+    pub fn synthetic_network_large(seed: i64) -> Network {
+        let mut buf = vec![0u8; NETWORK_SIZE_LARGE];
+        let mut state = seed as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as i32
+        };
+        let mut write_i16 = |offset: usize, val: i16| {
+            let le = val.to_le_bytes();
+            buf[offset] = le[0];
+            buf[offset + 1] = le[1];
+        };
+        let l0w_end = INPUTS * HIDDEN_SIZE_LARGE * 2;
+        let l0b_end = l0w_end + HIDDEN_SIZE_LARGE * 2;
+        let l1w_end = l0b_end + 2 * HIDDEN_SIZE_LARGE * 2;
+        for off in (0..l0w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0w_end..l0b_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0b_end..l1w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 121) as i32 - 60) as i16);
+        }
+        write_i16(l1w_end, ((next() as u32 % 2001) as i32 - 1000) as i16);
+        Network::from_bytes(&buf).unwrap()
+    }
+
     #[test]
     fn network_layout_matches_export_size() {
         assert_eq!(NETWORK_SIZE, 768 * 128 * 2 + 128 * 2 + 256 * 2 + 2 + 62);
@@ -564,6 +715,12 @@ pub(crate) mod tests {
             NETWORK_SIZE_INPUT_BUCKETED,
             768 * 10 * 128 * 2 + 128 * 2 + 8 * 256 * 2 + 16 + 48
         );
+        assert_eq!(
+            NETWORK_SIZE_LARGE,
+            768 * 256 * 2 + 256 * 2 + 512 * 2 + 2 + 62
+        );
+        assert_eq!(synthetic_network_large(1).hidden_size(), HIDDEN_SIZE_LARGE);
+        assert!(synthetic_network_large(1).is_large());
         assert_eq!(std::mem::align_of::<NetworkPlain>(), 64);
         assert_eq!(std::mem::align_of::<NetworkBucketed>(), 64);
         assert_eq!(std::mem::align_of::<NetworkInputBucketed>(), 64);
@@ -604,6 +761,7 @@ pub(crate) mod tests {
             Network::Plain(n) => &mut n.output_weights,
             Network::Bucketed(n) => &mut n.output_weights,
             Network::InputBucketed(n) => &mut n.output_weights,
+            Network::PlainLarge(n) => &mut n.output_weights,
         };
         for (i, w) in all_weights.iter_mut().enumerate() {
             *w = if i % 2 == 0 { 128 } else { -128 };

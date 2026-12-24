@@ -594,3 +594,23 @@ made games too short/decisive and was replaced.
   Not adopted (opt-in flag remains, default off).
 - `--save-rate N` is a trainer option; `HARNESS_SWA` / `HARNESS_SWA_LAST`
   control the harness averaging.
+
+### Wider plain network H=256 (node-limited matches make the extra width free)
+
+- Engine supports `Network::PlainLarge` (`(768 -> 256) x 2 -> 1`, boxed,
+  394,816-byte export) alongside all 128-wide variants, auto-detected by file
+  size; `AccumulatorLarge`, `init_accumulators_large`, `evaluate_large`,
+  `evaluate_fast_large`, and a dedicated 256-wide incremental update path
+  (`update_accumulators_large`). `dot_screlu_avx2` now takes slices.
+- Found and fixed a real bug while validating: null-move pruning copied the
+  128-wide accumulator stack but not the 256-wide one (`acc_stack_large`),
+  which made the net lose every game (−856 Elo) until fixed; the synthetic
+  large-net search parity test was strengthened to depth 4 so NMP is covered.
+- Trainer: `--hidden 128|256` (plain output only), runtime hidden width in all
+  builders and parity. `scripts/swa.py` now handles both widths.
+- Trained `--hidden 256 --max-eval 1000` (16 sb, 51 s, 394,816 bytes, parity OK
+  max 18.5 cp, mean 7.67 cp; `vf_validate` gen-55 shard MAE 108.2 / RMSE
+  199.8 / corr 0.890). 1,600-game matches at 5,000 nodes: **+17.39 ± 14.79**
+  vs the 128-wide `max_eval=1000` net, **+6.73 ± 14.85** vs the gen-51
+  incumbent. Harness default is now `HARNESS_HIDDEN=256`; H=512 not
+  implemented.

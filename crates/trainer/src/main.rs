@@ -32,12 +32,13 @@ use bullet_lib::{
 };
 use engine::cozy_chess::Board;
 use engine::nnue::{
-    Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, OUTPUT_BUCKETS,
+    Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, NETWORK_SIZE_LARGE,
+    OUTPUT_BUCKETS,
 };
 use viriformat::chess::board::Board as VBoard;
 use viriformat::chess::chessmove::Move as VMove;
 
-const HIDDEN_SIZE: usize = 128;
+const DEFAULT_HIDDEN_SIZE: usize = 128;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
@@ -128,6 +129,7 @@ fn usage() {
            --decided-accept F      smart-skip acceptance for |eval| >= max-eval (default 0.3)\n\
            --save-rate N           checkpoint every N superbatches (default: only at the end)\n\
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
+           --hidden N             hidden layer width: 128 (default) or 256 (plain output only)\n\
            --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
          \n\
@@ -267,6 +269,7 @@ struct TrainArgs {
     save_rate: Option<usize>,
     init_from: Option<String>,
     input_buckets: bool,
+    hidden: usize,
     output_buckets: usize,
 }
 
@@ -298,6 +301,7 @@ impl Default for TrainArgs {
             save_rate: None,
             init_from: None,
             input_buckets: false,
+            hidden: DEFAULT_HIDDEN_SIZE,
             output_buckets: 1,
         }
     }
@@ -356,6 +360,7 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--save-rate" => cfg.save_rate = next().parse().ok(),
             "--init-from" => cfg.init_from = Some(next()),
             "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
+            "--hidden" => cfg.hidden = next().parse().unwrap_or(DEFAULT_HIDDEN_SIZE),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
             "--help" | "-h" => {
                 usage();
@@ -411,6 +416,14 @@ fn run_train(args: &[String]) {
         );
         std::process::exit(2);
     }
+    if cfg.hidden != 128 && cfg.hidden != 256 {
+        eprintln!("error: --hidden must be 128 or 256, got {}", cfg.hidden);
+        std::process::exit(2);
+    }
+    if cfg.hidden == 256 && (cfg.input_buckets || cfg.output_buckets != 1) {
+        eprintln!("error: --hidden 256 is only supported for plain output (no input/output buckets)");
+        std::process::exit(2);
+    }
     let files = collect_vf_files(&cfg.data);
     if files.is_empty() {
         eprintln!("error: no .vf shards found in '{}'", cfg.data);
@@ -432,13 +445,14 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
         cfg.batch_size,
         bps,
         end_superbatch,
+        cfg.hidden,
         cfg.output_buckets,
         cfg.filter_check,
         cfg.filter_tactical,
@@ -506,6 +520,7 @@ fn run_train(args: &[String]) {
     };
     let _ = SF_LOSS_PARAMS.set((cfg.loss.1, cfg.loss.2));
     let use_sf_loss = cfg.loss.0 == LossKind::Sf;
+    let hidden = cfg.hidden;
 
     let file_refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
     let loader = ViriBinpackLoader::new_concat_multiple(
@@ -543,13 +558,13 @@ fn run_train(args: &[String]) {
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0f = builder.new_weights(
                     "l0f",
-                    Shape::new(HIDDEN_SIZE, 768),
+                    Shape::new(hidden, 768),
                     InitSettings::Zeroed,
                 );
                 let expanded_factoriser = l0f.repeat(num_input_buckets);
-                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, HIDDEN_SIZE);
+                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, hidden);
                 l0.weights = l0.weights + expanded_factoriser;
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
@@ -580,8 +595,8 @@ fn run_train(args: &[String]) {
             ])
             .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-                let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let l0 = builder.new_affine("l0", 768, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
@@ -607,8 +622,8 @@ fn run_train(args: &[String]) {
             ])
             .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs| {
-                let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);
+                let l0 = builder.new_affine("l0", 768, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, 1);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
@@ -629,7 +644,9 @@ fn run_train(args: &[String]) {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let expected_size = if cfg.input_buckets {
+    let expected_size = if cfg.hidden == 256 {
+        NETWORK_SIZE_LARGE
+    } else if cfg.input_buckets {
         NETWORK_SIZE_INPUT_BUCKETED
     } else if cfg.output_buckets == OUTPUT_BUCKETS {
         NETWORK_SIZE_BUCKETED
@@ -708,6 +725,7 @@ fn run_parity(args: &[String]) {
             std::process::exit(1);
         }
     };
+    let hidden = net.hidden_size();
 
     if net.has_input_buckets() {
         let num_input_buckets = get_num_buckets(&INPUT_BUCKET_LAYOUT);
@@ -733,13 +751,13 @@ fn run_parity(args: &[String]) {
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0f = builder.new_weights(
                     "l0f",
-                    Shape::new(HIDDEN_SIZE, 768),
+                    Shape::new(hidden, 768),
                     InitSettings::Zeroed,
                 );
                 let expanded_factoriser = l0f.repeat(num_input_buckets);
-                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, HIDDEN_SIZE);
+                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, hidden);
                 l0.weights = l0.weights + expanded_factoriser;
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
@@ -761,8 +779,8 @@ fn run_parity(args: &[String]) {
             ])
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
-                let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let l0 = builder.new_affine("l0", 768, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, OUTPUT_BUCKETS);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
@@ -783,8 +801,8 @@ fn run_parity(args: &[String]) {
             ])
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs| {
-                let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);
+                let l0 = builder.new_affine("l0", 768, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, 1);
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
