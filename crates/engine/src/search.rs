@@ -86,6 +86,11 @@ pub struct Searcher {
     pub tt: TranspositionTable,
     pub net: Option<Arc<Network>>,
     pub print_info: bool,
+    /// Keep the TT generation across consecutive `search` calls instead of
+    /// starting a fresh generation each time. Useful for self-play, where the
+    /// same game continues across searches, so deeper entries from earlier
+    /// moves survive hash collisions.
+    pub reuse_tt_between_searches: bool,
     stop: Arc<AtomicBool>,
     board: Board,
     board_stack: Box<[Board; MAX_PLY]>,
@@ -96,6 +101,9 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
     root_history: Vec<u64>,
+    rep_keys: Vec<u64>,
+    rep_used: Vec<u8>,
+    rep_mask: usize,
     nodes: u64,
     seldepth: u8,
     aborted: bool,
@@ -123,6 +131,7 @@ impl Searcher {
             tt: TranspositionTable::new(hash_mb),
             net: None,
             print_info: false,
+            reuse_tt_between_searches: false,
             stop: Arc::new(AtomicBool::new(false)),
             board: Board::startpos(),
             board_stack,
@@ -133,6 +142,9 @@ impl Searcher {
             killers: [[NULL_MOVE; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
             root_history: Vec::new(),
+            rep_keys: Vec::new(),
+            rep_used: Vec::new(),
+            rep_mask: 0,
             nodes: 0,
             seldepth: 0,
             aborted: false,
@@ -182,18 +194,21 @@ impl Searcher {
         self.seldepth = 0;
         self.aborted = false;
         self.start = Instant::now();
-        self.tt.new_search();
+        if !self.reuse_tt_between_searches {
+            self.tt.new_search();
+        }
         self.killers = [[NULL_MOVE; 2]; MAX_PLY];
         // Age history slightly to keep ordering fresh between searches.
         for color in &mut self.history {
             for from in color.iter_mut() {
                 for entry in from.iter_mut() {
-                    *entry /= 2;
+                    *entry >>= 1;
                 }
             }
         }
         self.root_history.clear();
         self.root_history.extend_from_slice(history);
+        self.build_root_rep_set();
 
         self.board = board.clone();
         self.board_stack[0] = board.clone();
@@ -451,6 +466,49 @@ impl Searcher {
         }
     }
 
+    fn build_root_rep_set(&mut self) {
+        let need = (self.root_history.len().saturating_mul(2) + 1).max(64).next_power_of_two();
+        if self.rep_keys.len() < need {
+            self.rep_keys.resize(need, 0);
+            self.rep_used.resize(need, 0);
+        }
+        self.rep_mask = self.rep_keys.len() - 1;
+        self.rep_used.fill(0);
+        for &key in &self.root_history {
+            let mut idx = Self::rep_slot(key) & self.rep_mask;
+            loop {
+                if self.rep_used[idx] == 0 {
+                    self.rep_used[idx] = 1;
+                    self.rep_keys[idx] = key;
+                    break;
+                }
+                if self.rep_keys[idx] == key {
+                    break;
+                }
+                idx = (idx + 1) & self.rep_mask;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn rep_slot(key: u64) -> usize {
+        (key ^ (key >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize
+    }
+
+    #[inline]
+    fn root_contains(&self, key: u64) -> bool {
+        let mut idx = Self::rep_slot(key) & self.rep_mask;
+        loop {
+            if self.rep_used[idx] == 0 {
+                return false;
+            }
+            if self.rep_keys[idx] == key {
+                return true;
+            }
+            idx = (idx + 1) & self.rep_mask;
+        }
+    }
+
     #[inline]
     fn is_repetition(&self, ply: usize) -> bool {
         let key = self.key_stack[ply];
@@ -461,12 +519,7 @@ impl Searcher {
             }
             i -= 2;
         }
-        for &h in &self.root_history {
-            if h == key {
-                return true;
-            }
-        }
-        false
+        self.root_contains(key)
     }
 
     #[inline]
@@ -496,10 +549,15 @@ impl Searcher {
 
     /// Applies feature changes for `mv` to the accumulators at `ply + 1`.
     #[inline]
-    fn update_accumulators(&mut self, ply: usize, parent: &Board, mv: Move) {
-        let Some(net) = self.net.as_deref() else { return };
-        self.acc_stack[ply + 1] = self.acc_stack[ply];
-        let acc_next = &mut self.acc_stack[ply + 1];
+    fn update_accumulators(
+        net: Option<&Network>,
+        parent: &Board,
+        prev: &[Accumulator; 2],
+        acc_next: &mut [Accumulator; 2],
+        mv: Move,
+    ) {
+        let Some(net) = net else { return };
+        *acc_next = *prev;
 
         let mut edit = |color: Color, piece: Piece, sq: Square, add: bool| {
             for p in [Color::White, Color::Black] {
@@ -544,9 +602,19 @@ impl Searcher {
 
     #[inline]
     fn make_move(&mut self, ply: usize, mv: Move) {
-        let parent = self.board.clone();
-        self.board_stack[ply] = parent.clone();
-        self.update_accumulators(ply, &parent, mv);
+        self.board_stack[ply] = self.board.clone();
+        {
+            let Self { board_stack, acc_stack, net, .. } = self;
+            let parent = &board_stack[ply];
+            let (before, rest) = acc_stack.split_at_mut(ply + 1);
+            Self::update_accumulators(
+                net.as_deref(),
+                parent,
+                &before[ply],
+                &mut rest[0],
+                mv,
+            );
+        }
         self.board.play_unchecked(mv);
         self.key_stack[ply + 1] = self.board.hash();
     }
@@ -587,7 +655,8 @@ impl Searcher {
         }
 
         let key = self.board.hash();
-        let tt_move = self.tt.probe(key, ply).and_then(|p| unpack_move(p.mv));
+        let probe = self.tt.probe(key, ply);
+        let tt_move = probe.and_then(|p| unpack_move(p.mv));
         let in_check = !self.board.checkers().is_empty();
 
         if depth <= 0 {
@@ -599,7 +668,7 @@ impl Searcher {
             depth = (depth + 1).min(MAX_PLY as i32 - 2);
         }
 
-        if let Some(probe) = self.tt.probe(key, ply) {
+        if let Some(probe) = probe {
             if probe.depth >= depth {
                 match probe.bound {
                     BOUND_EXACT => return probe.score,
@@ -982,7 +1051,15 @@ mod tests {
             for uci in line {
                 let mv = cozy_chess::util::parse_uci_move(&s.board, uci).unwrap();
                 let parent = s.board.clone();
-                s.update_accumulators(0, &parent, mv);
+                let mut next = [Accumulator::default(); 2];
+                Searcher::update_accumulators(
+                    s.net.as_deref(),
+                    &parent,
+                    &s.acc_stack[0],
+                    &mut next,
+                    mv,
+                );
+                s.acc_stack[1] = next;
                 s.board.play_unchecked(mv);
                 s.acc_stack[0] = s.acc_stack[1];
                 let stm = s.board.side_to_move() as usize;

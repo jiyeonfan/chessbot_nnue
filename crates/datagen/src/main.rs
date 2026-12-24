@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -188,26 +189,61 @@ fn parse_book_line(line: &str) -> Option<Board> {
     fen.parse::<Board>().ok()
 }
 
-fn load_book(path: &str) -> Vec<Board> {
-    let file = match File::open(path) {
-        Ok(f) => f,
+/// Opening book stored as raw text plus line byte ranges. FENs are parsed only
+/// for the positions actually drawn, avoiding parsing the whole (multi-million
+/// line) book at every datagen startup.
+struct Book {
+    text: String,
+    lines: Vec<(u32, u32)>,
+}
+
+impl Book {
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    fn parse_at(&self, idx: usize) -> Option<Board> {
+        let (start, end) = self.lines[idx];
+        parse_book_line(&self.text[start as usize..end as usize])
+    }
+
+    fn random_board(&self, rng: &mut Rng) -> Board {
+        for _ in 0..self.lines.len() {
+            let idx = rng.range(self.lines.len() as u64) as usize;
+            if let Some(board) = self.parse_at(idx) {
+                return board;
+            }
+        }
+        Board::startpos()
+    }
+}
+
+fn load_book(path: &str) -> Book {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
         Err(e) => {
             eprintln!("warning: could not open opening book '{path}': {e}; using startpos");
-            return vec![Board::startpos()];
+            let text = String::from("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+            let len = text.len() as u32;
+            return Book { text, lines: vec![(0, len)] };
         }
     };
-    let reader = BufReader::new(file);
-    let mut positions = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(b) = parse_book_line(&line) {
-            positions.push(b);
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            lines.push((offset as u32, (offset + line.len()) as u32));
         }
+        offset += line.len() + 1;
     }
-    if positions.is_empty() {
+    if lines.is_empty() {
         eprintln!("warning: opening book '{path}' contained no valid positions; using startpos");
-        positions.push(Board::startpos());
+        let text = String::from("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        let len = text.len() as u32;
+        return Book { text, lines: vec![(0, len)] };
     }
-    positions
+    Book { text, lines }
 }
 
 /// Converts a cozy-chess move (castling encoded as king-captures-rook) into
@@ -347,12 +383,12 @@ fn make_viri_game(board: &Board, moves: &[(VMove, i16)], outcome: GameOutcome) -
 
 fn play_game(
     searcher: &mut Searcher,
-    book: &[Board],
+    book: &Book,
     rng: &mut Rng,
     cfg: &Config,
 ) -> (Game, Stats) {
     // Pick a book position and play 2-3 random legal opening plies for diversity.
-    let start = book[(rng.range(book.len() as u64)) as usize].clone();
+    let start = book.random_board(rng);
     let mut board = start;
     let mut history: Vec<u64> = Vec::with_capacity(cfg.max_plies + 16);
     let mut counts: HashMap<u64, u32> = HashMap::new();
@@ -547,11 +583,13 @@ fn main() {
     }
 
     let start_all = Instant::now();
+    let next_game = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::new();
     for tid in 0..cfg.threads {
         let cfg_t = cfg.clone();
         let book_t = Arc::clone(&book);
         let net_t = network.clone();
+        let next_game_t = Arc::clone(&next_game);
         let path = paths[tid].clone();
         let seed_t = cfg.seed.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         handles.push(thread::spawn(move || -> (Stats, u64) {
@@ -562,10 +600,15 @@ fn main() {
             let mut searcher = Searcher::new(cfg_t.hash_mb);
             searcher.set_network(net_t);
             searcher.print_info = false;
+            searcher.reuse_tt_between_searches = true;
             let mut stats = Stats::default();
-            // Interleaved distribution: thread `tid` plays games tid, tid+T, ...
-            let mut game_idx = tid as u64;
-            while game_idx < cfg_t.games {
+            // Dynamic scheduling: threads pull the next game index so they
+            // finish together instead of idling behind the slowest shard.
+            loop {
+                let game_idx = next_game_t.fetch_add(1, Ordering::Relaxed);
+                if game_idx >= cfg_t.games {
+                    break;
+                }
                 let (game, gstats) = play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
                 game
                     .serialise_into(&mut writer)
@@ -578,7 +621,6 @@ fn main() {
                 stats.black_wins += gstats.black_wins;
                 stats.draws += gstats.draws;
                 stats.nodes += gstats.nodes;
-                game_idx += cfg_t.threads as u64;
             }
             let ms = t0.elapsed().as_millis() as u64;
             if !cfg_t.quiet {
