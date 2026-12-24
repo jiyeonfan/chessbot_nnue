@@ -6,20 +6,23 @@ desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
 training → parity verification → `fastchess` SPRT gating → promotion.
 
 Current status: milestones M0–M6 are complete, and the automated harness has
-run through generation 14 (4 promotions). Gen 14 promoted the first new
-incumbent since gen 5 under tightened SPRT bounds `[0, 5]`, a 1,200-round
-(2,400-game) SPRT cap, and a 192-shard replay window; gen 15 is next.
+run through generation 55 (11 promotions; incumbent remains gen-51). The
+self-play eval loop plateaued at ~2100–2150 Elo (diagnosed in
+`docs/RESULTS.md`); search v2 then added +77.7 Elo at the 5,000-node match
+control (H2H ~2174–2209), the SPRT cap was raised to 3,000 rounds (~±8 Elo),
+and the trainer gained Stockfish-style data filters (`--max-eval 1000`
+default) and datagen got search-verified random top-k openings. Gen 56 is next.
 
 ## Current state
 
 | Item | Value |
 |---|---|
-| Incumbent network | `nets/incumbent.bin` (gen-14, plain `(768 -> 128)x2 -> 1`) |
-| Incumbent SHA-256 | `e0391eaa5384e70afa0d573e102199fe2b79b757d80780b90ac50ca860e5ff40` |
-| Harness state | `NEXT_GEN=15`, `PROMOTIONS=4`, `LAST_GEN=14` (`logs/harness_state.env`) |
-| Replay window | up to 192 shards / 512 MB (~1.3M positions per generation) |
-| SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 1,200-round cap (2,400 games max) |
-| Next run | `./auto_harness.sh -auto` (trains and gates from gen-14) |
+| Incumbent network | `nets/incumbent.bin` (gen-51, plain `(768 -> 128)x2 -> 1`) |
+| Incumbent SHA-256 | `cae7f8b846c8aba9f844e4a953209b3d220337d96b6d5f6ebb2781e8ac292c79` |
+| Harness state | `NEXT_GEN=56`, `PROMOTIONS=11`, `LAST_GEN=55` (`logs/harness_state.env`) |
+| Replay window | up to 192 shards / 512 MB (~18.4M positions held; ~1.23M positions per generation) |
+| SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 3,000-round cap (6,000 games max, ~±8 Elo) |
+| Next run | `./auto_harness.sh -auto` (trains and gates from gen-56) |
 
 Generation history (`logs/sprt-gen-*.log`):
 
@@ -43,7 +46,13 @@ Generation history (`logs/sprt-gen-*.log`):
 Gens 6–13 all scored positively against the gen-5 incumbent but were rejected
 because the `[0, 5]` SPRT bound needs ~1,200–1,500 games to certify a +60 Elo
 edge; the cap was raised to 1,200 rounds (2,400 games) for gen-14 onward, and
-gen 14 promoted on the first attempt.
+gen 14 promoted on the first attempt. Gens 15–55 added promotions at gens 15,
+17, 18, 21, 27, 35 and 51 (11 total). From gen 36 the eval loop converged to
+a self-distillation fixed point (mean candidate gain dropped from +21 to
++5.6 Elo; gen-51 was a noise-tail promotion and subsequent candidates scored
+−24.5, −22.3, −11.9, +3.5, +3.5 against it); gen 55 was rejected at H0 after
+2,344 games (`−24.5 ± 12.2` Elo). See `docs/RESULTS.md` ("Plateau diagnosis")
+for the full evidence and the search v2 / trainer / datagen updates.
 
 Full benchmarks, experiments, and diagnostics are in
 [`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes
@@ -74,20 +83,27 @@ chessbot/
 
 - **Engine** (`crates/engine`): `cozy-chess` move generation (fancy magics by
   default, optional BMI2 `pext`), iterative-deepening alpha-beta search with
-  TT, quiescence, LMR, NMP, RFP, check extensions and killers, plus a
-  handcrafted PST bootstrap eval and quantized NNUE inference. NNUE is
-  `(768 -> 128) x 2 -> 1` dual-perspective SCReLU (`SCALE=400`, `QA=255`,
-  `QB=64`, 197,440-byte plain net), with an incremental accumulator stack
-  verified against reference evaluation at every search node. An 8-output-bucket
-  variant (`--output-buckets 8`, 201,024 bytes) is also supported.
+  TT, quiescence (SEE + delta pruning), PVS, aspiration windows, log-LMR,
+  late-move/futility pruning, NMP, RFP, check extensions, killers, history and
+  countermove ordering, plus a handcrafted PST bootstrap eval and quantized
+  NNUE inference. NNUE is `(768 -> 128) x 2 -> 1` dual-perspective SCReLU
+  (`SCALE=400`, `QA=255`, `QB=64`), with an incremental accumulator stack
+  verified against reference evaluation at every search node. Three export
+  architectures are auto-detected from file size: plain (197,440 bytes),
+  8 material-output-buckets (`--output-buckets 8`, 201,024 bytes) and
+  10 king-input-buckets (`ChessBucketsMirrored`) + 8 output buckets
+  (`--input-buckets true --output-buckets 8`, 1,970,496 bytes).
 - **Datagen** (`crates/datagen`): embeds the engine directly (no UCI pipes),
   plays self-play games from `data/book.epd` with randomized openings and a
   per-move soft node limit, records quiet/tactical positions in viriformat
   shards, and writes thread-local shard files with per-thread `BufWriter`s.
+  Search v2 reaches ~depth 4–5 at the default 6,500-node budget where the
+  earlier search stopped at depth 3.
 - **Trainer** (`crates/trainer`): `bullet_lib` CUDA backend (RTX 3050 / SM 8.6)
   streaming `.vf` shards, AdamW + cosine decay, eval-score distillation
-  (`--wdl 0` default), exports quantized `.bin` weights and can run a parity
-  check against the engine on 14 representative FENs.
+  (`--wdl 0` default, quiet-position filter on by default), exports quantized
+  `.bin` weights and can run a parity check against the engine on 14
+  representative FENs (plus any `--fen` extras).
 - **Harness** (`harness.sh`): fully automated self-play loop with rolling replay
   pruning, a mandatory parity gate, and `fastchess` SPRT promotion gating.
 
@@ -143,10 +159,10 @@ Key harness defaults (all overridable via environment variables):
 
 | Stage | Default | Environment override |
 |---|---|---|
-| Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH` |
-| Replay window | 192 shards / 512 MB | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
-| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, lr 1e-3, wdl 0, min ply 16 | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY` |
-| SPRT | 1,200 rounds (2,400 games max), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
+| Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB, search-verified top-k random openings (8 moves, 20-ply window, 50 cp, 4 candidates) | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH`, `HARNESS_WIN_STREAK`, `HARNESS_OPENING_RANDOM_MOVES`, `HARNESS_OPENING_RANDOM_MAX_PLY`, `HARNESS_OPENING_MARGIN`, `HARNESS_OPENING_CANDIDATES` |
+| Replay window | 192 shards / 512 MB (~18.4M positions) | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
+| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, lr 1e-3, wdl 0, min ply 16, quiet filter on, max eval 1000, plain output | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY`, `HARNESS_FILTER_CHECK`, `HARNESS_FILTER_TACTICAL`, `HARNESS_MAX_EVAL`, `HARNESS_MIN_PIECES`, `HARNESS_TRAIN_RANDOM_SKIP`, `HARNESS_LOSS`, `HARNESS_LOSS_POW`, `HARNESS_LOSS_ASYM`, `HARNESS_INPUT_BUCKETS`, `HARNESS_OUTPUT_BUCKETS`, `HARNESS_INIT_FROM` |
+| SPRT | 3,000 rounds (6,000 games max, ~±8 Elo), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
 
@@ -263,7 +279,8 @@ Options: `--threads`, `--games`, `--nodes` (soft node limit centered ±25%),
   --superbatches 16 --batch-size 16384 \
   --threads 4 --buffer-mb 256 \
   --checkpoints checkpoints --net-id g7 --seed 1007 \
-  --min-ply 16 --lr 0.001 --wdl 0.0
+  --min-ply 16 --lr 0.001 --wdl 0.0 \
+  --filter-check true --filter-tactical true
 
 # Parity gate: quantized engine eval vs bullet trainer eval on 14 FENs
 ./target/release/trainer parity checkpoints/g7-16 --net nets/candidate.bin
@@ -276,10 +293,13 @@ Trainer options: `--data` (`.vf` shard or directory), `--out`, `--superbatches`
 (default 16), `--batches-per-superbatch` (default: auto ~one pass over the data
 per superbatch), `--batch-size` (16384), `--lr` (0.001), `--wdl` (0.0; pure
 eval-score distillation), `--threads` (4), `--buffer-mb` (256), `--checkpoints`,
-`--net-id`, `--seed`, `--device`, `--min-ply` (16), `--output-buckets` (1 or 8).
-The trainer filters tactical/check/min-ply positions and exports plain
-197,440-byte or 8-output-bucket 201,024-byte networks; the engine auto-detects
-the architecture from file size.
+`--net-id`, `--seed`, `--device`, `--min-ply` (16), `--filter-check` (true),
+`--filter-tactical` (true), `--init-from` (warm start from a checkpoint dir),
+`--input-buckets` (false; 10 king buckets, requires `--output-buckets 8`),
+`--output-buckets` (1 or 8). The trainer filters tactical/check/min-ply
+positions and exports plain 197,440-byte, 8-output-bucket 201,024-byte or
+10-input-bucket 1,970,496-byte networks; the engine auto-detects the
+architecture from file size.
 
 ## Generated files and state
 

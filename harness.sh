@@ -83,7 +83,10 @@ fi
 INIT_FROM="${HARNESS_INIT_FROM:-}"
 # Data-selection filters (Stockfish nnue-pytorch style): skip decided
 # positions / low-material positions / random fraction, and loss function.
-MAX_EVAL="${HARNESS_MAX_EVAL:-31339}"
+# Stockfish-style decided-position filter: drop |eval| >= 1000 cp. Direct
+# paired matches on the 192-shard window: max_eval 1000 beat the old 31339
+# default by +26.5 +/- 14.8 Elo (and 1500 by +12 +/- 14.5 over 1000).
+MAX_EVAL="${HARNESS_MAX_EVAL:-1000}"
 MIN_PIECES="${HARNESS_MIN_PIECES:-4}"
 RANDOM_SKIP="${HARNESS_TRAIN_RANDOM_SKIP:-0.0}"
 LOSS="${HARNESS_LOSS:-mse}"

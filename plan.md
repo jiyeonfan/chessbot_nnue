@@ -84,7 +84,7 @@ Architecture: **Rust workspace (`engine` + `datagen` + `trainer`) + `viriformat`
 
 ## Milestone 5: Post-Harness Scaling & Optimization
 - [x] Scale hidden layer size (`128` -> `256` -> `512`) once replay buffer reaches ~1M positions per hidden neuron.
-  - Deferred by design: after gen-6 the replay is ~5.12M positions (~40.0k/neuron at 128); threshold 128M positions (~550 MB) is not met. `harness.sh` logs `positions_per_neuron` and a ready/deferred `scale:` line every generation; `HIDDEN_SIZE`/`NETWORK_SIZE` and trainer constants must change together with a fresh parity run when triggered.
+  - Deferred by design: the 192-shard replay window (512 MB cap) holds ~18.3M positions (~143k/neuron at 128); the 128M-position threshold is not met. `harness.sh` logs `positions_per_neuron` and a ready/deferred `scale:` line every generation; `HIDDEN_SIZE`/`NETWORK_SIZE` and trainer constants must change together with a fresh parity run when triggered. A 10-king-bucket input-feature architecture (+8 output buckets, 1.97 MB net) was implemented end-to-end (`Network::InputBucketed`, trainer `--input-buckets`) and is parity-exact, but under the current data/training recipe it is weaker (see `docs/RESULTS.md`, "Plateau diagnosis").
 - [x] Explore `bullet` progression features (input buckets, output buckets).
   - Output buckets (`MaterialCount::<8>`) implemented in trainer + engine with auto-detected 201,024-byte export and 14-FEN parity pass; 10-king-bucket `ChessBucketsMirrored` trainer probe exported 1,970,496 bytes (~10×) without OOM; engine input-bucket support deferred (needs king-move accumulator refresh and much more data).
 - [x] Benchmark `cozy-chess` with and without `pext` (BMI2) feature on the i5-10400.
