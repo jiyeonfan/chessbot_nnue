@@ -40,6 +40,7 @@ struct Config {
     opening_random_max_ply: u32,
     opening_margin: i32,
     opening_candidates: u32,
+    opening_quick_nodes: u64,
     quiet: bool,
 }
 
@@ -62,6 +63,7 @@ impl Default for Config {
             opening_random_max_ply: 20,
             opening_margin: 50,
             opening_candidates: 4,
+            opening_quick_nodes: 256,
             quiet: false,
         }
     }
@@ -88,6 +90,7 @@ fn usage() {
            --opening-random-max-ply N     opening window in plies (default 20)\n\
            --opening-margin CP            top-k window around the best static eval (default 50)\n\
            --opening-candidates N         maximum candidate moves in the window (default 4)\n\
+           --opening-quick-nodes N        nodes per shortlisted move search (default 256)\n\
            --quiet          suppress progress output\n\
            --help"
     );
@@ -128,6 +131,9 @@ fn parse_args() -> Config {
             "--opening-margin" => cfg.opening_margin = next().parse().unwrap_or(50),
             "--opening-candidates" => {
                 cfg.opening_candidates = next().parse().unwrap_or(4).max(1)
+            }
+            "--opening-quick-nodes" => {
+                cfg.opening_quick_nodes = next().parse().unwrap_or(256).max(16)
             }
             "--quiet" => cfg.quiet = true,
             "--help" | "-h" => {
@@ -439,16 +445,19 @@ impl HyperLogLog {
     }
 }
 
-/// Picks a random move among the top `candidates` legal moves by static
-/// evaluation that lie within `margin` cp of the best static move. This is
-/// the chessprogramming/Stockfish `random_multi_pv` + `random_multi_pv_diff`
-/// opening-diversity scheme, using the static eval as a cheap move score.
+/// Picks a random move among the top `candidates` legal moves within `margin`
+/// cp of the best move, mirroring Stockfish's gensfen `random_multi_pv` +
+/// `random_multi_pv_diff`: every legal move is ranked by static eval, the top
+/// few are verified with a tiny fixed-node search, and one of the best is
+/// chosen uniformly at random.
 fn random_top_move(
-    net: Option<&Network>,
+    searcher: &mut Searcher,
     board: &Board,
+    history: &[u64],
     rng: &mut Rng,
     candidates: u32,
     margin: i32,
+    quick_nodes: u64,
 ) -> Option<Move> {
     let mut legal = [Move { from: Square::A1, to: Square::A1, promotion: None }; 256];
     let mut count = 0usize;
@@ -467,13 +476,15 @@ fn random_top_move(
     if candidates <= 1 {
         return Some(legal[0]);
     }
+    // Stage 1: static eval shortlist (top 8 within 150 cp of the best static move).
+    let net = searcher.net.clone();
     let mut scored: Vec<(i32, Move)> = Vec::with_capacity(count);
     for &mv in &legal[..count] {
         let mut child = board.clone();
         child.play_unchecked(mv);
         let stm = child.side_to_move();
         let value = match child.status() {
-            cozy_chess::GameStatus::Ongoing => match net {
+            cozy_chess::GameStatus::Ongoing => match net.as_deref() {
                 Some(n) => {
                     let mut acc = [Accumulator::default(); 2];
                     n.init_accumulators(&child, &mut acc);
@@ -488,15 +499,41 @@ fn random_top_move(
         scored.push((-value, mv));
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let best = scored[0].0;
-    let mut pool: Vec<Move> = scored
+    let best_static = scored[0].0;
+    let shortlist: Vec<Move> = scored
+        .iter()
+        .filter(|(s, _)| *s >= best_static - 150)
+        .take(8)
+        .map(|&(_, mv)| mv)
+        .collect();
+
+    // Stage 2: quick search for each shortlisted move, from the mover's view.
+    let mut searched: Vec<(i32, Move)> = Vec::with_capacity(shortlist.len());
+    for mv in shortlist {
+        let mut child = board.clone();
+        child.play_unchecked(mv);
+        let mut hist: Vec<u64> = Vec::with_capacity(history.len() + 1);
+        hist.extend_from_slice(history);
+        hist.push(board.hash());
+        searcher.reset_stop();
+        let limits = SearchLimits {
+            soft_nodes: Some(quick_nodes),
+            nodes: Some(quick_nodes.saturating_mul(3)),
+            ..Default::default()
+        };
+        let res = searcher.search(&child, &hist, &limits);
+        searched.push((-res.score, mv));
+    }
+    searched.sort_by(|a, b| b.0.cmp(&a.0));
+    let best = searched[0].0;
+    let mut pool: Vec<Move> = searched
         .iter()
         .filter(|(s, _)| *s >= best - margin)
         .take(candidates as usize)
         .map(|&(_, mv)| mv)
         .collect();
     if pool.is_empty() {
-        pool.push(scored[0].1);
+        pool.push(searched[0].1);
     }
     Some(pool[rng.range(pool.len() as u64) as usize])
 }
@@ -571,11 +608,13 @@ fn play_game(
             if rng.range(u64::from(remaining_plies)) < u64::from(random_moves_left) {
                 random_moves_left -= 1;
                 if let Some(mv) = random_top_move(
-                    searcher.net.as_deref(),
+                    searcher,
                     &board,
+                    &history,
                     rng,
                     cfg.opening_candidates,
                     cfg.opening_margin,
+                    cfg.opening_quick_nodes,
                 ) {
                     chosen = mv;
                 }
