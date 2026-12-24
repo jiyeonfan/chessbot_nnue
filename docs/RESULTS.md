@@ -342,3 +342,50 @@ Unit tests also cover incremental accumulator parity for legal castling,
 en-passant, promotion and capture lines after fixing test fixtures that
 previously encoded moves onto own pieces (interpreted as castling by
 `play_unchecked`).
+
+### 5.7 Datagen search optimizations (v7–v12)
+
+Continuation of §5.6 with the same validation protocol: alternating 12-thread
+runs (300 games, 6500 nodes/move, `--hash 16`, seed 9999) and SHA-256-pinned
+single-thread output (`ae379da5a57762fbc26ceda9990e082ceffd34e0a1d07b836365ba81f6843729`,
+unchanged through every step). All changes are exact: they preserve search
+semantics, move ordering and tie-breaking bit-for-bit.
+
+| Snapshot | Changes | Wall vs previous (same-run) |
+|---|---|---:|
+| v7 | TT huge pages: `#[repr(C, align(16))]` entries, 2 MiB-aligned base + `madvise(MADV_HUGEPAGE)` before faulting in; ~0.7% | −0.7% |
+| v8 | Capture-only quiescence movegen when not in check (`generate_tactical_moves`): generates captures/ep/promotions only, in the exact order of the full legal generator filtered to those moves | −13.6% |
+| v9 | Vendored `cozy-chess` 0.3.4 (`vendor/cozy-chess`) adding `Board::play_unchecked_known(mv, moved, victim, is_castle)` — search passes the moved/victim pieces from move metadata instead of re-scanning piece bitboards; workspace switched to fat LTO (`lto = "fat"`, `codegen-units = 1`) | −4.6% |
+| v10 | `score_move_meta`: quiet-move fast path (skip victim/promotion decoding), side-to-move passed in instead of re-read from the board, redundant history clamp dropped (history is maintained within `[0, 800_000]`) | ~0% (kept; simplifies hot path) |
+| v11 | Move-metadata decode via lookup tables (`MOVED_LUT`/`VICTIM_LUT`) instead of branchy matches; selection sort keeps the running best in a register (one load per comparison) | −6.2% |
+| v12 | Fixed TT prefetch indexing bug: `prefetch` warmed `entries[index]` while `probe` reads `entries[start + index]`; ever since the v7 huge-page alignment introduced `start > 0`, every prefetch targeted the wrong line. TT probe samples dropped 14% → 6.5% of profile | −5.8% |
+
+Final same-run comparison (6 alternating rounds, trimmed means, measured on a
+busier host than §5.6 so absolute values are inflated): v6 9.16 s vs v12
+6.63 s — **1.38× wall time** (≈1.38× nodes/s), consistent with the product of
+the per-step deltas above.
+
+v8 correctness is covered by `search::tests::tactical_move_gen_matches_filtered_legal_gen`:
+`generate_tactical_moves` output (moves and metadata) is asserted equal to the
+filtered legal generator on six handcrafted positions (en passant, pins,
+promotions, checks, castling rights) plus 4,000 random play positions. The
+vendored cozy-chess passes its own upstream suite (63 tests) with the
+`play_unchecked_known` patch.
+
+Rejected experiments (all parity-exact, all measured slower or neutral):
+
+- cozy-chess `pext` feature (BMI2 move encoding): ~1.2% slower, likely larger
+  tables/cache pressure.
+- Skipping the TT prefetch for quiescence children (they never probe): ~3.7%
+  slower — two `make_move` instantiations hurt more than the wasted prefetch.
+- Issuing the prefetch from the caller after `make_move`: ~3.6% slower — loses
+  the overlap with the accumulator update.
+- Moving the TT probe ahead of the draw/repetition checks: ~4% slower —
+  shortens the prefetch-to-probe cover window.
+
+After v12 the SIGPROF profile is flat: TT probe 6.5%, NNUE weight-row loads
+~6%, vectorized accumulator add/sub ~6.5%, zobrist hashing ~2%, fast-eval
+ScreLU/output SIMD ~4%, movegen (magic index, square iteration) ~6%, no single
+hotspot above 7%. Remaining ideas (undo records instead of board clones,
+deferred accumulator updates for TT-cutoff children) are estimated at 1–2%
+each with meaningful parity risk and were not pursued.
