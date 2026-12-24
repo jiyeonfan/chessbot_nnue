@@ -645,6 +645,7 @@ impl Searcher {
     #[inline]
     fn update_accumulators(
         net: Option<&Network>,
+        board: &Board,
         us: Color,
         is_castle: bool,
         prev: &[Accumulator; 2],
@@ -699,35 +700,42 @@ impl Searcher {
         let weights = net.feature_weights();
         for perspective in [Color::White, Color::Black] {
             let p = perspective as usize;
-            let r0 = Network::feature_index(
-                perspective,
-                rem[0].0 == perspective,
-                rem[0].1,
-                rem[0].2,
-            );
-            let a0 = Network::feature_index(
-                perspective,
-                add[0].0 == perspective,
-                add[0].1,
-                add[0].2,
-            );
+            // With king-bucketed inputs, every feature of a perspective
+            // changes when its own king moves (or castles): rebuild it.
+            if moved == Piece::King && us == perspective && net.has_input_buckets() {
+                net.refresh_perspective(board, perspective, &mut acc_next[p]);
+                continue;
+            }
+            // Feature offset + horizontal flip for this perspective's king
+            // bucket (`(0, 0)` for non-bucketed networks). `board` is the
+            // position after the move; for non-king moves the king square is
+            // unchanged so this matches the parent's buckets.
+            let (offset, flip) = net.input_offset(board, perspective);
+            let r0 = offset
+                + (Network::feature_index(perspective, rem[0].0 == perspective, rem[0].1, rem[0].2)
+                    ^ flip);
+            let a0 = offset
+                + (Network::feature_index(perspective, add[0].0 == perspective, add[0].1, add[0].2)
+                    ^ flip);
             let r1 = if nr > 1 {
-                Network::feature_index(
-                    perspective,
-                    rem[1].0 == perspective,
-                    rem[1].1,
-                    rem[1].2,
-                )
+                offset
+                    + (Network::feature_index(
+                        perspective,
+                        rem[1].0 == perspective,
+                        rem[1].1,
+                        rem[1].2,
+                    ) ^ flip)
             } else {
                 0
             };
             let a1 = if na > 1 {
-                Network::feature_index(
-                    perspective,
-                    add[1].0 == perspective,
-                    add[1].1,
-                    add[1].2,
-                )
+                offset
+                    + (Network::feature_index(
+                        perspective,
+                        add[1].0 == perspective,
+                        add[1].1,
+                        add[1].2,
+                    ) ^ flip)
             } else {
                 0
             };
@@ -797,6 +805,7 @@ impl Searcher {
             let (before, rest) = acc_stack.split_at_mut(ply + 1);
             Self::update_accumulators(
                 net.as_deref(),
+                board,
                 us,
                 is_castle,
                 &before[ply],
@@ -1749,8 +1758,11 @@ mod tests {
                 let us = parent.side_to_move();
                 let is_castle = piece == Piece::King && parent.colors(us).has(mv.to);
                 let mut next = [Accumulator::default(); 2];
+                let mut child_board = parent.clone();
+                child_board.play_unchecked(mv);
                 Searcher::update_accumulators(
                     s.net.as_deref(),
+                    &child_board,
                     us,
                     is_castle,
                     &s.acc_stack[0],
@@ -1759,7 +1771,7 @@ mod tests {
                     meta,
                 );
                 s.acc_stack[1] = next;
-                s.board.play_unchecked(mv);
+                s.board = child_board;
                 s.acc_stack[0] = s.acc_stack[1];
                 let stm = s.board.side_to_move() as usize;
                 let incremental = net.evaluate(&s.board, &s.acc_stack[0][stm], &s.acc_stack[0][1 - stm]);
@@ -1789,6 +1801,37 @@ mod tests {
             let limits = SearchLimits {
                 depth: Some(4),
                 nodes: Some(3000),
+                ..Default::default()
+            };
+            let res = s.search(&board, &[], &limits);
+            assert!(res.best_move.is_some(), "no move for {fen}");
+            s.clear_state();
+        }
+    }
+
+    #[test]
+    fn search_eval_matches_reference_with_input_buckets() {
+        use crate::nnue::tests::synthetic_input_bucketed_network;
+
+        let net = Arc::new(synthetic_input_bucketed_network(889));
+        let mut s = Searcher::new(4);
+        s.set_network(Some(Arc::clone(&net)));
+        s.verify_eval = true;
+
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r1bq1rk1/pp2n1pp/4pp2/4n3/2Q5/PP2P1P1/1B3PBP/R3K1NR w KQ - 1 16",
+            "2kr1b1r/ppp2pp1/2n4p/4pb2/2P4P/PPNnB1P1/5PBN/R4RK1 b - - 0 16",
+            "r1b1k2r/1pp2ppp/1bn1p3/pBq3B1/P1NnQ3/2NP4/1PP3PP/R2K3R w kq - 14 16",
+        ];
+        for fen in fens {
+            let board: Board = fen.parse().unwrap();
+            let limits = SearchLimits {
+                depth: Some(4),
+                nodes: Some(6000),
                 ..Default::default()
             };
             let res = s.search(&board, &[], &limits);

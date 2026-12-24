@@ -28,6 +28,25 @@ pub const QB: i16 = 64;
 pub const INPUTS: usize = 768;
 /// Number of output buckets used by the optional material-bucketed network.
 pub const OUTPUT_BUCKETS: usize = 8;
+/// Number of king buckets used by the optional input-bucketed network
+/// (bullet's `ChessBucketsMirrored` with the 10-bucket layout below).
+pub const INPUT_BUCKETS: usize = 10;
+pub const INPUTS_BUCKETED: usize = INPUTS * INPUT_BUCKETS;
+
+/// King-square bucket layout matching bullet's `ChessBucketsMirrored`: indexed
+/// by `rank * 4 + mirrored_file`, where `mirrored_file` folds a..h onto d..a.
+#[rustfmt::skip]
+const BUCKET_LAYOUT: [usize; 32] = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    8, 8, 8, 8,
+    8, 8, 8, 8,
+    9, 9, 9, 9,
+    9, 9, 9, 9,
+];
+const MIRROR_FILE: [usize; 8] = [0, 1, 2, 3, 3, 2, 1, 0];
 
 /// Column of the feature-weight matrix (`768` columns of `HIDDEN_SIZE` i16s).
 #[derive(Clone, Copy)]
@@ -90,19 +109,35 @@ pub struct NetworkBucketed {
     pub output_bias: [i16; OUTPUT_BUCKETS],
 }
 
+/// King-bucketed input + material-bucketed output network (bullet's
+/// `ChessBucketsMirrored` 10-bucket inputs with the factorised `l0f` merged
+/// into `l0w`, plus `MaterialCount::<8>` outputs).
+#[repr(C, align(64))]
+pub struct NetworkInputBucketed {
+    pub feature_weights: [Accumulator; INPUTS_BUCKETED],
+    pub feature_bias: Accumulator,
+    pub output_weights: [i16; OUTPUT_BUCKETS * 2 * HIDDEN_SIZE],
+    pub output_bias: [i16; OUTPUT_BUCKETS],
+}
+
 /// Loaded quantized network, auto-detected from file size.
 pub enum Network {
     Plain(NetworkPlain),
     Bucketed(NetworkBucketed),
+    /// Boxed because the 1.97 MB struct would otherwise blow small thread stacks.
+    InputBucketed(Box<NetworkInputBucketed>),
 }
 
 /// Exactly matches the size of bullet's 64-byte padded plain `quantised.bin`.
 pub const NETWORK_SIZE: usize = std::mem::size_of::<NetworkPlain>();
 /// Size of bullet's padded 8-output-bucket `quantised.bin`.
 pub const NETWORK_SIZE_BUCKETED: usize = std::mem::size_of::<NetworkBucketed>();
+/// Size of bullet's padded 10-input-bucket + 8-output-bucket `quantised.bin`.
+pub const NETWORK_SIZE_INPUT_BUCKETED: usize = std::mem::size_of::<NetworkInputBucketed>();
 
 const _: () = assert!(NETWORK_SIZE == 197_440);
 const _: () = assert!(NETWORK_SIZE_BUCKETED == 201_024);
+const _: () = assert!(NETWORK_SIZE_INPUT_BUCKETED == 1_970_496);
 
 fn load_struct<T>(bytes: &[u8], label: &str) -> Result<T, String> {
     let layout = Layout::new::<T>();
@@ -128,6 +163,29 @@ fn load_struct<T>(bytes: &[u8], label: &str) -> Result<T, String> {
     Ok(value)
 }
 
+/// Heap-allocates `T` and copies the quantized bytes into it, avoiding a
+/// multi-megabyte by-value temporary on the stack.
+fn load_struct_boxed<T>(bytes: &[u8], label: &str) -> Result<Box<T>, String> {
+    let layout = Layout::new::<T>();
+    let need = layout.size();
+    if bytes.len() < need {
+        return Err(format!(
+            "{label} too small: got {} bytes, expected at least {need}",
+            bytes.len()
+        ));
+    }
+    // SAFETY: `layout` has non-zero size; we check for allocation failure and
+    // copy `need` initialized bytes into the allocation before boxing it.
+    unsafe {
+        let raw = alloc(layout) as *mut T;
+        if raw.is_null() {
+            return Err("failed to allocate network".to_string());
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), raw as *mut u8, need);
+        Ok(Box::from_raw(raw))
+    }
+}
+
 impl Network {
     /// Loads a quantized network written by bullet (`quantised.bin`).
     pub fn from_file(path: &str) -> Result<Arc<Self>, String> {
@@ -138,7 +196,10 @@ impl Network {
     /// Copies a quantized buffer into a 64-byte aligned network.
     /// The architecture is detected from the padded buffer size.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() >= NETWORK_SIZE_BUCKETED {
+        if bytes.len() >= NETWORK_SIZE_INPUT_BUCKETED {
+            load_struct_boxed::<NetworkInputBucketed>(bytes, "EvalFile (input-bucketed)")
+                .map(Network::InputBucketed)
+        } else if bytes.len() >= NETWORK_SIZE_BUCKETED {
             load_struct::<NetworkBucketed>(bytes, "EvalFile (bucketed)")
                 .map(Network::Bucketed)
         } else if bytes.len() >= NETWORK_SIZE {
@@ -156,15 +217,22 @@ impl Network {
     pub fn output_buckets(&self) -> usize {
         match self {
             Network::Plain(_) => 1,
-            Network::Bucketed(_) => OUTPUT_BUCKETS,
+            Network::Bucketed(_) | Network::InputBucketed(_) => OUTPUT_BUCKETS,
         }
     }
 
+    /// True for king-bucketed input features (`ChessBucketsMirrored`).
     #[inline]
-    pub fn feature_weights(&self) -> &[Accumulator; INPUTS] {
+    pub fn has_input_buckets(&self) -> bool {
+        matches!(self, Network::InputBucketed(_))
+    }
+
+    #[inline]
+    pub fn feature_weights(&self) -> &[Accumulator] {
         match self {
             Network::Plain(n) => &n.feature_weights,
             Network::Bucketed(n) => &n.feature_weights,
+            Network::InputBucketed(n) => &n.feature_weights,
         }
     }
 
@@ -173,6 +241,59 @@ impl Network {
         match self {
             Network::Plain(n) => &n.feature_bias,
             Network::Bucketed(n) => &n.feature_bias,
+            Network::InputBucketed(n) => &n.feature_bias,
+        }
+    }
+
+    /// King-bucket index and horizontal-flip mask for `perspective`, matching
+    /// bullet's `ChessBucketsMirrored`:
+    /// - the king square is oriented to the perspective's own side (rank flip
+    ///   for Black), then bucketed by `rank * 4 + mirrored_file`;
+    /// - when the oriented king sits on files e..h the feature's file bits are
+    ///   mirrored horizontally (`flip = 7`).
+    #[inline(always)]
+    pub fn input_bucket(board: &Board, perspective: Color) -> (usize, usize) {
+        let ksq = board.king(perspective) as usize;
+        let oriented = if perspective == Color::Black { ksq ^ 56 } else { ksq };
+        let file = oriented & 7;
+        let rank = oriented >> 3;
+        let bucket = BUCKET_LAYOUT[rank * 4 + MIRROR_FILE[file]];
+        let flip = if file > 3 { 7 } else { 0 };
+        (bucket, flip)
+    }
+
+    /// Returns `(feature_offset, flip_mask)` to apply to `feature_index` for
+    /// `perspective`; `(0, 0)` for networks without input buckets.
+    #[inline(always)]
+    pub fn input_offset(&self, board: &Board, perspective: Color) -> (usize, usize) {
+        if self.has_input_buckets() {
+            let (bucket, flip) = Self::input_bucket(board, perspective);
+            (bucket * INPUTS, flip)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Rebuilds one perspective accumulator from scratch for `board`.
+    #[inline]
+    pub fn refresh_perspective(&self, board: &Board, perspective: Color, acc: &mut Accumulator) {
+        *acc = *self.feature_bias();
+        let (offset, flip) = self.input_offset(board, perspective);
+        for color in [Color::White, Color::Black] {
+            let own = color == perspective;
+            for piece in [
+                Piece::Pawn,
+                Piece::Knight,
+                Piece::Bishop,
+                Piece::Rook,
+                Piece::Queen,
+                Piece::King,
+            ] {
+                for sq in board.colored_pieces(color, piece) {
+                    let idx = offset + (Self::feature_index(perspective, own, piece, sq) ^ flip);
+                    acc.add_feature(idx, self);
+                }
+            }
         }
     }
 
@@ -193,24 +314,7 @@ impl Network {
     #[inline]
     pub fn init_accumulators(&self, board: &Board, out: &mut [Accumulator; 2]) {
         for perspective in [Color::White, Color::Black] {
-            let mut acc = *self.feature_bias();
-            for color in [Color::White, Color::Black] {
-                let own = color == perspective;
-                for piece in [
-                    Piece::Pawn,
-                    Piece::Knight,
-                    Piece::Bishop,
-                    Piece::Rook,
-                    Piece::Queen,
-                    Piece::King,
-                ] {
-                    for sq in board.colored_pieces(color, piece) {
-                        let idx = Self::feature_index(perspective, own, piece, sq);
-                        acc.add_feature(idx, self);
-                    }
-                }
-            }
-            out[perspective as usize] = acc;
+            self.refresh_perspective(board, perspective, &mut out[perspective as usize]);
         }
     }
 
@@ -219,6 +323,11 @@ impl Network {
         match self {
             Network::Plain(n) => (&n.output_weights, n.output_bias),
             Network::Bucketed(n) => {
+                let bucket = output_bucket(board);
+                let start = bucket * 2 * HIDDEN_SIZE;
+                (&n.output_weights[start..start + 2 * HIDDEN_SIZE], n.output_bias[bucket])
+            }
+            Network::InputBucketed(n) => {
                 let bucket = output_bucket(board);
                 let start = bucket * 2 * HIDDEN_SIZE;
                 (&n.output_weights[start..start + 2 * HIDDEN_SIZE], n.output_bias[bucket])
@@ -237,6 +346,7 @@ impl Network {
             let weights: &[i16] = match self {
                 Network::Plain(n) => &n.output_weights,
                 Network::Bucketed(n) => &n.output_weights,
+                Network::InputBucketed(n) => &n.output_weights,
             };
             weights.iter().all(|&w| (-128..=128).contains(&w))
         }
@@ -410,6 +520,39 @@ pub(crate) mod tests {
         Network::from_bytes(&buf).unwrap()
     }
 
+    /// Deterministic synthetic 10-input-bucket + 8-output-bucket network.
+    pub fn synthetic_input_bucketed_network(seed: i64) -> Network {
+        let mut buf = vec![0u8; NETWORK_SIZE_INPUT_BUCKETED];
+        let mut state = seed as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as i32
+        };
+        let mut write_i16 = |offset: usize, val: i16| {
+            let le = val.to_le_bytes();
+            buf[offset] = le[0];
+            buf[offset + 1] = le[1];
+        };
+        let l0w_end = INPUTS_BUCKETED * HIDDEN_SIZE * 2;
+        let l0b_end = l0w_end + HIDDEN_SIZE * 2;
+        let l1w_end = l0b_end + OUTPUT_BUCKETS * 2 * HIDDEN_SIZE * 2;
+        for off in (0..l0w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0w_end..l0b_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0b_end..l1w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 121) as i32 - 60) as i16);
+        }
+        for i in 0..OUTPUT_BUCKETS {
+            write_i16(l1w_end + i * 2, ((next() as u32 % 2001) as i32 - 1000) as i16);
+        }
+        Network::from_bytes(&buf).unwrap()
+    }
+
     #[test]
     fn network_layout_matches_export_size() {
         assert_eq!(NETWORK_SIZE, 768 * 128 * 2 + 128 * 2 + 256 * 2 + 2 + 62);
@@ -417,11 +560,18 @@ pub(crate) mod tests {
             NETWORK_SIZE_BUCKETED,
             768 * 128 * 2 + 128 * 2 + 8 * 256 * 2 + 16 + 48
         );
+        assert_eq!(
+            NETWORK_SIZE_INPUT_BUCKETED,
+            768 * 10 * 128 * 2 + 128 * 2 + 8 * 256 * 2 + 16 + 48
+        );
         assert_eq!(std::mem::align_of::<NetworkPlain>(), 64);
         assert_eq!(std::mem::align_of::<NetworkBucketed>(), 64);
+        assert_eq!(std::mem::align_of::<NetworkInputBucketed>(), 64);
         assert_eq!(std::mem::align_of::<Accumulator>(), 64);
         assert_eq!(synthetic_network(1).output_buckets(), 1);
         assert_eq!(synthetic_bucketed_network(1).output_buckets(), OUTPUT_BUCKETS);
+        assert!(synthetic_input_bucketed_network(1).has_input_buckets());
+        assert_eq!(synthetic_input_bucketed_network(1).output_buckets(), OUTPUT_BUCKETS);
         // Material bucket boundaries: 2..=5 pieces -> bucket 0, 30..=32 -> bucket 7.
         let empty: Board = "4k3/8/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
         assert_eq!(output_bucket(&empty), 0);
@@ -453,6 +603,7 @@ pub(crate) mod tests {
         let all_weights: &mut [i16] = match net {
             Network::Plain(n) => &mut n.output_weights,
             Network::Bucketed(n) => &mut n.output_weights,
+            Network::InputBucketed(n) => &mut n.output_weights,
         };
         for (i, w) in all_weights.iter_mut().enumerate() {
             *w = if i % 2 == 0 { 128 } else { -128 };

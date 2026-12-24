@@ -12,8 +12,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use bullet_lib::{
-    game::{inputs::Chess768, outputs::MaterialCount},
-    nn::optimiser::AdamW,
+    game::{
+        inputs::{get_num_buckets, Chess768, ChessBucketsMirrored},
+        outputs::MaterialCount,
+    },
+    nn::{
+        optimiser::{AdamW, AdamWParams},
+        InitSettings, Shape,
+    },
     trainer::{
         save::SavedFormat,
         schedule::{lr::CosineDecayLR, wdl::ConstantWDL, TrainingSchedule, TrainingSteps},
@@ -25,12 +31,27 @@ use bullet_lib::{
     },
 };
 use engine::cozy_chess::Board;
-use engine::nnue::{Network, OUTPUT_BUCKETS, NETWORK_SIZE, NETWORK_SIZE_BUCKETED};
+use engine::nnue::{
+    Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, OUTPUT_BUCKETS,
+};
 
 const HIDDEN_SIZE: usize = 128;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
+
+/// 10 king buckets matching the engine's `ChessBucketsMirrored` layout.
+#[rustfmt::skip]
+const INPUT_BUCKET_LAYOUT: [usize; 32] = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    8, 8, 8, 8,
+    8, 8, 8, 8,
+    9, 9, 9, 9,
+    9, 9, 9, 9,
+];
 
 fn usage() {
     println!(
@@ -51,6 +72,10 @@ fn usage() {
            --seed N                RNG seed (default 1)\n\
            --device N              CUDA device ordinal (default 0)\n\
            --min-ply N             filter: minimum ply (default 16)\n\
+           --filter-check BOOL     filter: skip positions in check (default true)\n\
+           --filter-tactical BOOL  filter: skip positions after captures/promotions (default true)\n\
+           --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
+           --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
          \n\
          Parity mode:\n\
@@ -76,6 +101,10 @@ struct TrainArgs {
     seed: u64,
     device: i32,
     min_ply: u32,
+    filter_check: bool,
+    filter_tactical: bool,
+    init_from: Option<String>,
+    input_buckets: bool,
     output_buckets: usize,
 }
 
@@ -96,9 +125,17 @@ impl Default for TrainArgs {
             seed: 1,
             device: 0,
             min_ply: 16,
+            filter_check: true,
+            filter_tactical: true,
+            init_from: None,
+            input_buckets: false,
             output_buckets: 1,
         }
     }
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
 fn parse_train_args(args: &[String]) -> TrainArgs {
@@ -128,6 +165,10 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--seed" => cfg.seed = next().parse().unwrap_or(1),
             "--device" => cfg.device = next().parse().unwrap_or(0),
             "--min-ply" => cfg.min_ply = next().parse().unwrap_or(16),
+            "--filter-check" => cfg.filter_check = parse_bool(&next()),
+            "--filter-tactical" => cfg.filter_tactical = parse_bool(&next()),
+            "--init-from" => cfg.init_from = Some(next()),
+            "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
             "--help" | "-h" => {
                 usage();
@@ -177,6 +218,12 @@ fn run_train(args: &[String]) {
         );
         std::process::exit(2);
     }
+    if cfg.input_buckets && cfg.output_buckets != OUTPUT_BUCKETS {
+        eprintln!(
+            "error: --input-buckets requires --output-buckets {OUTPUT_BUCKETS}"
+        );
+        std::process::exit(2);
+    }
     let files = collect_vf_files(&cfg.data);
     if files.is_empty() {
         eprintln!("error: no .vf shards found in '{}'", cfg.data);
@@ -198,14 +245,17 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
         cfg.batch_size,
         bps,
         end_superbatch,
-        cfg.output_buckets
+        cfg.output_buckets,
+        cfg.filter_check,
+        cfg.filter_tactical,
+        cfg.init_from.as_deref().unwrap_or("-")
     );
 
     let schedule = TrainingSchedule {
@@ -235,9 +285,12 @@ fn run_train(args: &[String]) {
 
     let mut filter = Filter::default();
     filter.min_ply = cfg.min_ply;
-    // Retrievability/tactical filtering: skip checks and tactical moves (captures, promotions).
-    filter.filter_check = true;
-    filter.filter_tactical = true;
+    // Self-play experiments (see docs/RESULTS.md) showed that training only on
+    // quiet, non-check positions is clearly better for pure eval distillation:
+    // including tactical/check positions cost 15-70 Elo, so the defaults keep
+    // them filtered out (overridable with --filter-check/--filter-tactical).
+    filter.filter_check = cfg.filter_check;
+    filter.filter_tactical = cfg.filter_tactical;
     let filter = ViriFilter::Builtin(filter);
 
     let file_refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
@@ -248,7 +301,56 @@ fn run_train(args: &[String]) {
         filter,
     );
 
-    if cfg.output_buckets == OUTPUT_BUCKETS {
+    if cfg.input_buckets {
+        // 10 king-bucket inputs (ChessBucketsMirrored) with factorised l0f
+        // merged into l0w at export time, plus 8 material output buckets.
+        let num_input_buckets = get_num_buckets(&INPUT_BUCKET_LAYOUT);
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(ChessBucketsMirrored::new(INPUT_BUCKET_LAYOUT))
+            .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
+            .seed(cfg.seed)
+            .use_device(cfg.device)
+            .save_format(&[
+                SavedFormat::id("l0w")
+                    .transform(move |store, weights| {
+                        let factoriser =
+                            store.get("l0f").values.f32().repeat(num_input_buckets);
+                        weights.into_iter().zip(factoriser).map(|(a, b)| a + b).collect()
+                    })
+                    .round()
+                    .quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+                let l0f = builder.new_weights(
+                    "l0f",
+                    Shape::new(HIDDEN_SIZE, 768),
+                    InitSettings::Zeroed,
+                );
+                let expanded_factoriser = l0f.repeat(num_input_buckets);
+                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, HIDDEN_SIZE);
+                l0.weights = l0.weights + expanded_factoriser;
+                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let stm_hidden = l0.forward(stm_inputs).screlu();
+                let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                let hidden_layer = stm_hidden.concat(ntm_hidden);
+                l1.forward(hidden_layer).select(output_buckets)
+            });
+        let stricter_clipping =
+            AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
+        trainer.optimiser.set_params_for_weight("l0w", stricter_clipping);
+        trainer.optimiser.set_params_for_weight("l0f", stricter_clipping);
+        if let Some(path) = &cfg.init_from {
+            println!("trainer: warming from checkpoint {path}");
+            trainer.load_from_checkpoint(path);
+        }
+        trainer.run(&schedule, &settings, &loader);
+    } else if cfg.output_buckets == OUTPUT_BUCKETS {
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
@@ -271,6 +373,10 @@ fn run_train(args: &[String]) {
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
                 l1.forward(hidden_layer).select(output_buckets)
             });
+        if let Some(path) = &cfg.init_from {
+            println!("trainer: warming from checkpoint {path}");
+            trainer.load_from_checkpoint(path);
+        }
         trainer.run(&schedule, &settings, &loader);
     } else {
         let mut trainer = ValueTrainerBuilder::default()
@@ -294,6 +400,10 @@ fn run_train(args: &[String]) {
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
                 l1.forward(hidden_layer)
             });
+        if let Some(path) = &cfg.init_from {
+            println!("trainer: warming from checkpoint {path}");
+            trainer.load_from_checkpoint(path);
+        }
         trainer.run(&schedule, &settings, &loader);
     }
 
@@ -305,7 +415,9 @@ fn run_train(args: &[String]) {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let expected_size = if cfg.output_buckets == OUTPUT_BUCKETS {
+    let expected_size = if cfg.input_buckets {
+        NETWORK_SIZE_INPUT_BUCKETED
+    } else if cfg.output_buckets == OUTPUT_BUCKETS {
         NETWORK_SIZE_BUCKETED
     } else {
         NETWORK_SIZE
@@ -342,12 +454,19 @@ const PARITY_FENS: [&str; 14] = [
 fn run_parity(args: &[String]) {
     let mut checkpoint: Option<String> = None;
     let mut net_path: Option<String> = None;
+    let mut extra_fens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--net" => {
                 i += 1;
                 net_path = args.get(i).cloned();
+            }
+            "--fen" => {
+                i += 1;
+                if let Some(fen) = args.get(i) {
+                    extra_fens.push(fen.clone());
+                }
             }
             "--help" | "-h" => {
                 usage();
@@ -376,7 +495,45 @@ fn run_parity(args: &[String]) {
         }
     };
 
-    if net.output_buckets() == OUTPUT_BUCKETS {
+    if net.has_input_buckets() {
+        let num_input_buckets = get_num_buckets(&INPUT_BUCKET_LAYOUT);
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(ChessBucketsMirrored::new(INPUT_BUCKET_LAYOUT))
+            .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
+            .save_format(&[
+                SavedFormat::id("l0w")
+                    .transform(move |store, weights| {
+                        let factoriser =
+                            store.get("l0f").values.f32().repeat(num_input_buckets);
+                        weights.into_iter().zip(factoriser).map(|(a, b)| a + b).collect()
+                    })
+                    .round()
+                    .quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+                let l0f = builder.new_weights(
+                    "l0f",
+                    Shape::new(HIDDEN_SIZE, 768),
+                    InitSettings::Zeroed,
+                );
+                let expanded_factoriser = l0f.repeat(num_input_buckets);
+                let mut l0 = builder.new_affine("l0", 768 * num_input_buckets, HIDDEN_SIZE);
+                l0.weights = l0.weights + expanded_factoriser;
+                let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
+                let stm_hidden = l0.forward(stm_inputs).screlu();
+                let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                let hidden_layer = stm_hidden.concat(ntm_hidden);
+                l1.forward(hidden_layer).select(output_buckets)
+            });
+        trainer.load_from_checkpoint(&checkpoint);
+        report_parity(&net, &extra_fens, |fen| trainer.eval(fen) * SCALE as f32);
+    } else if net.output_buckets() == OUTPUT_BUCKETS {
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
@@ -398,7 +555,7 @@ fn run_parity(args: &[String]) {
                 l1.forward(hidden_layer).select(output_buckets)
             });
         trainer.load_from_checkpoint(&checkpoint);
-        report_parity(&net, |fen| trainer.eval(fen) * SCALE as f32);
+        report_parity(&net, &extra_fens, |fen| trainer.eval(fen) * SCALE as f32);
     } else {
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
@@ -420,14 +577,16 @@ fn run_parity(args: &[String]) {
                 l1.forward(hidden_layer)
             });
         trainer.load_from_checkpoint(&checkpoint);
-        report_parity(&net, |fen| trainer.eval(fen) * SCALE as f32);
+        report_parity(&net, &extra_fens, |fen| trainer.eval(fen) * SCALE as f32);
     }
 }
 
-fn report_parity(net: &Network, mut eval_cp: impl FnMut(&str) -> f32) {
+fn report_parity(net: &Network, extra_fens: &[String], mut eval_cp: impl FnMut(&str) -> f32) {
     let mut max_diff = 0f32;
     let mut sum_abs = 0f32;
-    for (idx, fen) in PARITY_FENS.iter().enumerate() {
+    let mut fens: Vec<&str> = PARITY_FENS.to_vec();
+    fens.extend(extra_fens.iter().map(|s| s.as_str()));
+    for (idx, fen) in fens.iter().enumerate() {
         let trainer_cp = eval_cp(fen);
         let board: Board = fen.parse().expect("valid parity FEN");
         let engine_cp = engine::nnue::reference_eval(net, &board) as f32;
@@ -438,10 +597,10 @@ fn report_parity(net: &Network, mut eval_cp: impl FnMut(&str) -> f32) {
             "parity[{idx:02}] engine={engine_cp:8.2} trainer={trainer_cp:8.2} abs_diff={diff:6.2} fen={fen}"
         );
     }
-    let mean_diff = sum_abs / PARITY_FENS.len() as f32;
+    let mean_diff = sum_abs / fens.len() as f32;
     println!(
         "parity summary: samples={} max_abs_diff_cp={max_diff:.2} mean_abs_diff_cp={mean_diff:.2} buckets={}",
-        PARITY_FENS.len(),
+        fens.len(),
         net.output_buckets()
     );
     // Quantization of l0/l1 weights to i16 introduces small rounding differences.
