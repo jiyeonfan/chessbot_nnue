@@ -87,6 +87,23 @@ impl TranspositionTable {
         (key as usize) & self.mask
     }
 
+    /// Warms the cache line for the entry that `probe(key, ..)` will read.
+    /// Issued after a move is made so the memory latency overlaps the rest of
+    /// the move setup instead of stalling at the child node's probe.
+    #[inline(always)]
+    pub fn prefetch(&self, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            let ptr = self.entries.as_ptr().add(self.index(key)) as *const i8;
+            _mm_prefetch(ptr, _MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = self.index(key);
+        }
+    }
+
     #[inline(always)]
     pub fn probe(&self, key: u64, ply: usize) -> Option<TTProbe> {
         let e = self.entries[self.index(key)];

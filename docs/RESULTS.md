@@ -311,3 +311,34 @@ No speedup was observed: with `target-cpu=native` LLVM already auto-vectorizes
 the scalar accumulators/eval loop, and the search/movegen overhead dominates.
 The manual intrinsics were reverted, keeping the simpler scalar code (same
 decision as the `pext` probe).
+
+### 5.6 Datagen search optimizations (v1–v6)
+
+Datagen throughput optimizations were validated with alternating 12-thread
+runs (300 games, 6500 nodes/move, `--hash 16`, seed 9999, incumbent net,
+`data/book.epd`), measuring nodes/CPU-second and wall time over three
+rounds. Single-thread 20-game output (seed 42) is SHA-256 pinned against the
+v2 reference `ae379da5a57762fbc26ceda9990e082ceffd34e0a1d07b836365ba81f6843729`
+after every change (`--threads 1 --games 20 --nodes 6500 --hash 16`).
+
+| Snapshot | Changes | Mean nodes/s | Mean wall |
+|---|---|---:|---:|
+| v1 baseline | pre-`2ae5ad5` | 2.63M | 12.33 s |
+| v2 (`2ae5ad5`) | root-repetition set, fewer board clones, single TT probe/node, history aging, lazy book parse, dynamic scheduling, datagen TT reuse | 3.08M | 10.25 s |
+| v3 (`f89da80`) | fused accumulator feature updates (single add/sub pass per move, copy-make) | 3.12M | 10.25 s |
+| v4 | intermediate move-metadata / inlining build (before `e954b36` was finalized) | 3.17M | 9.98 s |
+| v5 (`e954b36`) | per-ply move metadata, tactical-only qsearch filtering, score-move from metadata, inlined hot primitives, bitboard material check | 3.39M | 9.31 s |
+| v6 | Lizard SCReLU AVX2 dot product (`vpmullw`+`vpmaddwd`, exact for `|l1w| <= 128`), halfmove-bounded repetition scan, TT prefetch after make-move | 3.98M | 7.99 s |
+
+v6 is **1.51×** the baseline in nodes/s and 1.54× in wall time. Ablating the TT
+prefetch alone gave a small ~0.5–1% CPU-time improvement (within run-to-run
+noise), while the fast NNUE forward pass accounts for most of the v5→v6 gain.
+The fast eval is gated by `Network::can_fast_eval()` (all output weights within
+±128 and AVX2 enabled); networks outside that range fall back to the generic
+`evaluate()` loop. `nnue::tests::fast_eval_matches_generic_eval` verifies
+bit-exact equality for plain and bucketed networks at the ±128 boundary.
+
+Unit tests also cover incremental accumulator parity for legal castling,
+en-passant, promotion and capture lines after fixing test fixtures that
+previously encoded moves onto own pieces (interpreted as castling by
+`play_unchecked`).

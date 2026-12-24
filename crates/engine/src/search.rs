@@ -85,6 +85,7 @@ pub fn unpack_move(v: u16) -> Option<Move> {
 pub struct Searcher {
     pub tt: TranspositionTable,
     pub net: Option<Arc<Network>>,
+    fast_eval: bool,
     pub print_info: bool,
     /// Keep the TT generation across consecutive `search` calls instead of
     /// starting a fresh generation each time. Useful for self-play, where the
@@ -133,6 +134,7 @@ impl Searcher {
         Self {
             tt: TranspositionTable::new(hash_mb),
             net: None,
+            fast_eval: false,
             print_info: false,
             reuse_tt_between_searches: false,
             stop: Arc::new(AtomicBool::new(false)),
@@ -177,6 +179,7 @@ impl Searcher {
     }
 
     pub fn set_network(&mut self, net: Option<Arc<Network>>) {
+        self.fast_eval = net.as_deref().is_some_and(Network::can_fast_eval);
         self.net = net;
     }
 
@@ -478,6 +481,13 @@ impl Searcher {
     fn evaluate_net(&self, net: &Network, ply: usize) -> i32 {
         let stm = self.board.side_to_move() as usize;
         let acc = &self.acc_stack[ply];
+        #[cfg(target_feature = "avx2")]
+        let value = if self.fast_eval {
+            net.evaluate_fast(&self.board, &acc[stm], &acc[1 - stm])
+        } else {
+            net.evaluate(&self.board, &acc[stm], &acc[1 - stm])
+        };
+        #[cfg(not(target_feature = "avx2"))]
         let value = net.evaluate(&self.board, &acc[stm], &acc[1 - stm]);
         #[cfg(test)]
         if self.verify_eval {
@@ -535,16 +545,19 @@ impl Searcher {
     }
 
     #[inline]
-    fn is_repetition(&self, ply: usize) -> bool {
+    fn is_repetition(&self, ply: usize, halfmove_clock: usize) -> bool {
         let key = self.key_stack[ply];
         let mut i = ply as isize - 2;
-        while i >= 0 {
+        let min_i = ply as isize - halfmove_clock as isize;
+        while i >= 0 && i >= min_i {
             if self.key_stack[i as usize] == key {
                 return true;
             }
             i -= 2;
         }
-        self.root_contains(key)
+        // Positions before the search root are only reachable within the
+        // halfmove window if it extends past the root itself.
+        halfmove_clock > ply && self.root_contains(key)
     }
 
     #[inline]
@@ -580,7 +593,8 @@ impl Searcher {
     #[inline]
     fn update_accumulators(
         net: Option<&Network>,
-        parent: &Board,
+        us: Color,
+        is_castle: bool,
         prev: &[Accumulator; 2],
         acc_next: &mut [Accumulator; 2],
         mv: Move,
@@ -594,11 +608,9 @@ impl Searcher {
         let mut nr = 0usize;
         let mut na = 0usize;
 
-        let us = parent.side_to_move();
         let them = !us;
         let moved = meta_moved(meta);
         let victim = meta_victim(meta);
-        let is_castle = moved == Piece::King && parent.colors(us).has(mv.to);
 
         if is_castle {
             let (king_file, rook_file) = if mv.from.file() < mv.to.file() {
@@ -713,25 +725,33 @@ impl Searcher {
 
     #[inline]
     fn make_move(&mut self, ply: usize, mv: Move, meta: u8) {
+        let us = self.board.side_to_move();
+        let is_castle =
+            meta_moved(meta) == Piece::King && self.board.colors(us).has(mv.to);
         {
-            let Self { board, board_stack, acc_stack, net, .. } = self;
-            let (before, rest) = acc_stack.split_at_mut(ply + 1);
+            let Self { board, board_stack, acc_stack, key_stack, net, tt, .. } = self;
             // Read the parent position straight from `board` (still hot in
             // registers/L1) before copying it to the unmake stack; reading it
             // back from the fresh stack copy caused a wide store-forwarding
             // stall on every node.
+            board_stack[ply] = board.clone();
+            board.play_unchecked(mv);
+            let key = board.hash();
+            key_stack[ply + 1] = key;
+            // Start the child's TT fetch now: the accumulator update below
+            // provides latency cover before the child calls `probe`.
+            tt.prefetch(key);
+            let (before, rest) = acc_stack.split_at_mut(ply + 1);
             Self::update_accumulators(
                 net.as_deref(),
-                board,
+                us,
+                is_castle,
                 &before[ply],
                 &mut rest[0],
                 mv,
                 meta,
             );
-            board_stack[ply] = board.clone();
-            board.play_unchecked(mv);
         }
-        self.key_stack[ply + 1] = self.board.hash();
     }
 
     #[inline]
@@ -766,7 +786,11 @@ impl Searcher {
         if ply >= MAX_PLY - 1 {
             return self.evaluate(ply);
         }
-        if self.board.halfmove_clock() >= 100 || self.is_repetition(ply) || self.insufficient_material() {
+        let halfmove_clock = self.board.halfmove_clock() as usize;
+        if halfmove_clock >= 100
+            || (halfmove_clock >= 4 && self.is_repetition(ply, halfmove_clock))
+            || self.insufficient_material()
+        {
             return 0;
         }
 
@@ -817,7 +841,9 @@ impl Searcher {
                 self.board_stack[ply] = self.board.clone();
                 self.acc_stack[ply + 1] = self.acc_stack[ply];
                 self.board = null_board;
-                self.key_stack[ply + 1] = self.board.hash();
+                let null_key = self.board.hash();
+                self.key_stack[ply + 1] = null_key;
+                self.tt.prefetch(null_key);
                 let r = 2 + depth / 6;
                 let score = -self.negamax(depth - 1 - r, -beta, -beta + 1, ply + 1, false);
                 self.unmake_move(ply);
@@ -957,7 +983,11 @@ impl Searcher {
         if ply >= MAX_PLY - 1 {
             return self.evaluate(ply);
         }
-        if self.board.halfmove_clock() >= 100 || self.is_repetition(ply) || self.insufficient_material() {
+        let halfmove_clock = self.board.halfmove_clock() as usize;
+        if halfmove_clock >= 100
+            || (halfmove_clock >= 4 && self.is_repetition(ply, halfmove_clock))
+            || self.insufficient_material()
+        {
             return 0;
         }
 
@@ -1217,7 +1247,7 @@ mod tests {
         let lines: [(&str, &[&str]); 4] = [
             (
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-                &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "d7d6", "d2d3", "c8g4", "e8g8"],
+                &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "g8f6", "d2d3", "d7d6", "c1g5", "c8g4", "h2h3", "e8g8"],
             ),
             (
                 "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
@@ -1240,10 +1270,13 @@ mod tests {
                     || mv.promotion.is_some()
                     || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
                 let meta = pack_meta(piece, victim, !tactical);
+                let us = parent.side_to_move();
+                let is_castle = piece == Piece::King && parent.colors(us).has(mv.to);
                 let mut next = [Accumulator::default(); 2];
                 Searcher::update_accumulators(
                     s.net.as_deref(),
-                    &parent,
+                    us,
+                    is_castle,
                     &s.acc_stack[0],
                     &mut next,
                     mv,

@@ -214,17 +214,42 @@ impl Network {
         }
     }
 
-    /// Quantized forward pass matching bullet's reference inference.
     #[inline(always)]
-    pub fn evaluate(&self, board: &Board, us: &Accumulator, them: &Accumulator) -> i32 {
-        let (weights, bias): (&[i16], i16) = match self {
+    fn output_head(&self, board: &Board) -> (&[i16], i16) {
+        match self {
             Network::Plain(n) => (&n.output_weights, n.output_bias),
             Network::Bucketed(n) => {
                 let bucket = output_bucket(board);
                 let start = bucket * 2 * HIDDEN_SIZE;
                 (&n.output_weights[start..start + 2 * HIDDEN_SIZE], n.output_bias[bucket])
             }
-        };
+        }
+    }
+
+    /// Returns true when the packed AVX2 forward pass is bit-exact for this
+    /// network. The fast path multiplies `y * weight` in i16 before the
+    /// pairwise `madd`, which is only exact when `|weight| <= 128` (so that
+    /// `255 * weight` and the signed i32 accumulation both stay in range).
+    #[inline]
+    pub fn can_fast_eval(&self) -> bool {
+        #[cfg(target_feature = "avx2")]
+        {
+            let weights: &[i16] = match self {
+                Network::Plain(n) => &n.output_weights,
+                Network::Bucketed(n) => &n.output_weights,
+            };
+            weights.iter().all(|&w| (-128..=128).contains(&w))
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            false
+        }
+    }
+
+    /// Quantized forward pass matching bullet's reference inference.
+    #[inline(always)]
+    pub fn evaluate(&self, board: &Board, us: &Accumulator, them: &Accumulator) -> i32 {
+        let (weights, bias) = self.output_head(board);
 
         let mut output: i32 = 0;
         for (&input, &weight) in us.vals.iter().zip(&weights[..HIDDEN_SIZE]) {
@@ -234,11 +259,58 @@ impl Network {
             output += screlu(input) * i32::from(weight);
         }
 
-        output /= i32::from(QA);
-        output += i32::from(bias);
-        output *= SCALE;
-        output /= i32::from(QA) * i32::from(QB);
-        output
+        finish_eval(output, bias)
+    }
+
+    /// AVX2 forward pass using `y * w` in i16 and pairwise `vpmaddwd`.
+    /// Requires `can_fast_eval()` to have returned true for this network.
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    pub fn evaluate_fast(&self, board: &Board, us: &Accumulator, them: &Accumulator) -> i32 {
+        let (weights, bias) = self.output_head(board);
+        let mut output = dot_screlu_avx2(&us.vals, &weights[..HIDDEN_SIZE]);
+        output = output.wrapping_add(dot_screlu_avx2(&them.vals, &weights[HIDDEN_SIZE..]));
+        finish_eval(output, bias)
+    }
+}
+
+#[inline(always)]
+fn finish_eval(output: i32, bias: i16) -> i32 {
+    let mut output = output / i32::from(QA);
+    output += i32::from(bias);
+    output *= SCALE;
+    output /= i32::from(QA) * i32::from(QB);
+    output
+}
+
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+fn dot_screlu_avx2(vals: &[i16; HIDDEN_SIZE], weights: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(weights.len(), HIDDEN_SIZE);
+    // SAFETY: AVX2 is enabled at compile time, both slices have HIDDEN_SIZE
+    // elements, and `_mm256_loadu_si256` accepts unaligned addresses.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA);
+        let mut sum = _mm256_setzero_si256();
+        let vals_ptr = vals.as_ptr();
+        let weights_ptr = weights.as_ptr();
+        let mut i = 0usize;
+        while i < HIDDEN_SIZE {
+            let x = _mm256_loadu_si256(vals_ptr.add(i) as *const __m256i);
+            let w = _mm256_loadu_si256(weights_ptr.add(i) as *const __m256i);
+            let y = _mm256_min_epi16(qa, _mm256_max_epi16(zero, x));
+            let yw = _mm256_mullo_epi16(y, w);
+            sum = _mm256_add_epi32(sum, _mm256_madd_epi16(y, yw));
+            i += 16;
+        }
+        let lo = _mm256_castsi256_si128(sum);
+        let hi = _mm256_extracti128_si256(sum, 1);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+        let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+        _mm_cvtsi128_si32(s)
     }
 }
 
@@ -290,18 +362,18 @@ pub(crate) mod tests {
         let l0b_end = l0w_end + HIDDEN_SIZE * 2;
         let l1w_end = l0b_end + 2 * HIDDEN_SIZE * 2;
         for off in (0..l0w_end).step_by(2) {
-            let v = (next() % 401 - 200) as i16;
+            let v = ((next() as u32 % 401) as i32 - 200) as i16;
             write_i16(off, v);
         }
         for off in (l0w_end..l0b_end).step_by(2) {
-            let v = (next() % 401 - 200) as i16;
+            let v = ((next() as u32 % 401) as i32 - 200) as i16;
             write_i16(off, v);
         }
         for off in (l0b_end..l1w_end).step_by(2) {
-            let v = (next() % 121 - 60) as i16;
+            let v = ((next() as u32 % 121) as i32 - 60) as i16;
             write_i16(off, v);
         }
-        write_i16(l1w_end, (next() % 2001 - 1000) as i16);
+        write_i16(l1w_end, ((next() as u32 % 2001) as i32 - 1000) as i16);
         Network::from_bytes(&buf).unwrap()
     }
 
@@ -324,16 +396,16 @@ pub(crate) mod tests {
         let l0b_end = l0w_end + HIDDEN_SIZE * 2;
         let l1w_end = l0b_end + OUTPUT_BUCKETS * 2 * HIDDEN_SIZE * 2;
         for off in (0..l0w_end).step_by(2) {
-            write_i16(off, (next() % 401 - 200) as i16);
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
         }
         for off in (l0w_end..l0b_end).step_by(2) {
-            write_i16(off, (next() % 401 - 200) as i16);
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
         }
         for off in (l0b_end..l1w_end).step_by(2) {
-            write_i16(off, (next() % 121 - 60) as i16);
+            write_i16(off, ((next() as u32 % 121) as i32 - 60) as i16);
         }
         for i in 0..OUTPUT_BUCKETS {
-            write_i16(l1w_end + i * 2, (next() % 2001 - 1000) as i16);
+            write_i16(l1w_end + i * 2, ((next() as u32 % 2001) as i32 - 1000) as i16);
         }
         Network::from_bytes(&buf).unwrap()
     }
@@ -355,6 +427,73 @@ pub(crate) mod tests {
         assert_eq!(output_bucket(&empty), 0);
         let full: Board = Board::startpos();
         assert_eq!(output_bucket(&full), 7);
+    }
+
+    #[cfg(target_feature = "avx2")]
+    fn assert_fast_eval_parity(net: &Network) {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+        for fen in fens {
+            let board: Board = fen.parse().unwrap();
+            let mut acc = [Accumulator::default(); 2];
+            net.init_accumulators(&board, &mut acc);
+            let stm = board.side_to_move() as usize;
+            assert_eq!(
+                net.evaluate_fast(&board, &acc[stm], &acc[1 - stm]),
+                net.evaluate(&board, &acc[stm], &acc[1 - stm])
+            );
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    fn set_boundary_weights(net: &mut Network) {
+        let all_weights: &mut [i16] = match net {
+            Network::Plain(n) => &mut n.output_weights,
+            Network::Bucketed(n) => &mut n.output_weights,
+        };
+        for (i, w) in all_weights.iter_mut().enumerate() {
+            *w = if i % 2 == 0 { 128 } else { -128 };
+        }
+    }
+
+    #[cfg(target_feature = "avx2")]
+    #[test]
+    fn fast_eval_matches_generic_eval() {
+        {
+            let net = synthetic_network(7);
+            assert!(net.can_fast_eval());
+            assert_fast_eval_parity(&net);
+        }
+        {
+            let net = synthetic_bucketed_network(11);
+            assert!(net.can_fast_eval());
+            assert_fast_eval_parity(&net);
+        }
+
+        // Boundary weights: |w| == 128 stays exact, 129 disables the fast path.
+        {
+            let mut net = synthetic_network(3);
+            set_boundary_weights(&mut net);
+            assert!(net.can_fast_eval());
+            assert_fast_eval_parity(&net);
+            if let Network::Plain(n) = &mut net {
+                n.output_weights[HIDDEN_SIZE - 1] = 129;
+            }
+            assert!(!net.can_fast_eval());
+        }
+        {
+            let mut net = synthetic_bucketed_network(5);
+            set_boundary_weights(&mut net);
+            assert!(net.can_fast_eval());
+            assert_fast_eval_parity(&net);
+            if let Network::Bucketed(n) = &mut net {
+                n.output_weights[HIDDEN_SIZE - 1] = 129;
+            }
+            assert!(!net.can_fast_eval());
+        }
     }
 
     #[test]
@@ -416,12 +555,12 @@ pub(crate) mod tests {
     fn incremental_matches_reference() {
         let net = synthetic_network(42);
         let mut board: Board =
-            "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4".parse().unwrap();
+            "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4".parse().unwrap();
         let mut acc = [Accumulator::default(); 2];
         net.init_accumulators(&board, &mut acc);
 
         // Play a short sequence and verify from-scratch parity after each move.
-        let line = ["g1f3", "g8f6", "f3g5", "d7d5", "e4d5", "c6d4", "g5f7", "e8f7"];
+        let line = ["d2d3", "f8c5", "c2c3", "g8f6", "e1g1", "d7d6", "c1g5", "h7h6", "g5h6", "g7h6"];
         for uci in line {
             let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
             let parent = board.clone();
@@ -523,7 +662,7 @@ pub(crate) mod tests {
             // White and Black both castle.
             (
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-                &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "d7d6", "d2d3", "c8g4", "e8g8"],
+                &["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "g8f6", "d2d3", "d7d6", "c1g5", "c8g4", "h2h3", "e8g8"],
             ),
             // En passant capture.
             (
