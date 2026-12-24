@@ -614,3 +614,29 @@ made games too short/decisive and was replaced.
   vs the 128-wide `max_eval=1000` net, **+6.73 ± 14.85** vs the gen-51
   incumbent. Harness default is now `HARNESS_HIDDEN=256`; H=512 not
   implemented.
+
+### Datagen NPS / 4k-node labels, QAT, pentanomial SPRT
+
+- **LMR lookup table**: replaced the per-candidate `f64::ln` calls in
+  `lmr()` with a precomputed table (clamped depth 1..32, move 1..63). Datagen
+  benchmark (1,200 games, 6,500 nodes, 12 threads, hash 16, seed 9001):
+  53.4 s → **51.7 s** (~+3% nodes/s). No profiler (`perf`) is available in
+  this WSL image, so deeper hot-path work was not done.
+- **4k-node label test**: 12,000 games at 4,000 nodes took 255.3 s and
+  produced 1,183,735 positions (4,636 pos/s) vs 427.5 s / 1,184,330 positions
+  (2,770 pos/s) for 6,500 nodes — **1.67× faster generation**. Training on
+  12 shards from each (16 sb, `max_eval=1000`, 128 hidden) and matching the
+  two nets (1,600 games, 5,000 nodes): 4,000-node labels scored
+  **−22.40 ± 15.24 Elo** vs 6,500-node labels at equal data volume. Decision:
+  keep 6,500 nodes.
+- **QAT** (`--qat true`): fake-quantised l0/l1 weights and biases with
+  straight-through gradients (`faux_quantise(QA/QB)`, l1 weights clipped to
+  ±2.0). Trained H=256 QAT net (54.4 s, parity OK) vs the non-QAT H=256 net
+  (same seed/config): **−25.02 ± 14.30 Elo** → QAT stays opt-in/off by default
+  (`HARNESS_QAT=0`).
+- **Pentanomial SPRT**: `scripts/pentanomial_sprt.py` reduces a fastchess PGN
+  to colour-reversed pairs (Round+FEN), reports pentanomial counts, pair-score
+  Elo CI and the normal-approximation paired SPRT LLR. Validated on
+  `logs/sprt-gen-56.pgn`: 6,000 games → 3,000 pairs, counts
+  `[408, 564, 1058, 520, 450]`, Elo **+2.32 ± 7.63** (identical to fastchess),
+  LLR −0.06.

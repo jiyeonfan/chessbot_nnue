@@ -1714,13 +1714,28 @@ fn score_move_meta(
     history[stm][mv.from as usize][mv.to as usize]
 }
 
+/// Precomputed late-move-reduction table (avoids `ln` calls per candidate move).
+fn lmr_table() -> &'static [[i8; 64]; 33] {
+    static TABLE: std::sync::OnceLock<[[i8; 64]; 33]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [[0i8; 64]; 33];
+        for d in 1..33usize {
+            for m in 1..64usize {
+                let r = (0.75 + ((d as f64).ln() * (m as f64).ln()) / 2.25).round() as i8;
+                t[d][m] = r;
+            }
+        }
+        t
+    })
+}
+
 /// Late move reduction as a function of remaining depth and move index.
 /// PV nodes get one ply less reduction.
 #[inline]
 fn lmr(depth: i32, move_num: usize, is_pv: bool) -> i32 {
-    let d = depth.max(1) as f64;
-    let m = move_num.max(1) as f64;
-    let mut r = (0.75 + (d.ln() * m.ln()) / 2.25).round() as i32;
+    let d = depth.clamp(1, 32) as usize;
+    let m = move_num.clamp(1, 63);
+    let mut r = i32::from(lmr_table()[d][m]);
     if is_pv {
         r -= 1;
     }

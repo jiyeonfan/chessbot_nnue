@@ -129,6 +129,7 @@ fn usage() {
            --decided-accept F      smart-skip acceptance for |eval| >= max-eval (default 0.3)\n\
            --save-rate N           checkpoint every N superbatches (default: only at the end)\n\
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
+           --qat BOOL             quantisation-aware training (fake quant + STE; plain output only) (default false)\n\
            --hidden N             hidden layer width: 128 (default) or 256 (plain output only)\n\
            --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
@@ -270,6 +271,7 @@ struct TrainArgs {
     init_from: Option<String>,
     input_buckets: bool,
     hidden: usize,
+    qat: bool,
     output_buckets: usize,
 }
 
@@ -302,6 +304,7 @@ impl Default for TrainArgs {
             init_from: None,
             input_buckets: false,
             hidden: DEFAULT_HIDDEN_SIZE,
+            qat: false,
             output_buckets: 1,
         }
     }
@@ -361,6 +364,7 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--init-from" => cfg.init_from = Some(next()),
             "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
             "--hidden" => cfg.hidden = next().parse().unwrap_or(DEFAULT_HIDDEN_SIZE),
+            "--qat" => cfg.qat = parse_bool(&next()),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
             "--help" | "-h" => {
                 usage();
@@ -424,6 +428,10 @@ fn run_train(args: &[String]) {
         eprintln!("error: --hidden 256 is only supported for plain output (no input/output buckets)");
         std::process::exit(2);
     }
+    if cfg.qat && (cfg.input_buckets || cfg.output_buckets != 1) {
+        eprintln!("error: --qat is currently only supported for plain output (no input/output buckets)");
+        std::process::exit(2);
+    }
     let files = collect_vf_files(&cfg.data);
     if files.is_empty() {
         eprintln!("error: no .vf shards found in '{}'", cfg.data);
@@ -445,7 +453,7 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} qat={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
@@ -453,6 +461,7 @@ fn run_train(args: &[String]) {
         bps,
         end_superbatch,
         cfg.hidden,
+        cfg.qat,
         cfg.output_buckets,
         cfg.filter_check,
         cfg.filter_tactical,
@@ -521,6 +530,7 @@ fn run_train(args: &[String]) {
     let _ = SF_LOSS_PARAMS.set((cfg.loss.1, cfg.loss.2));
     let use_sf_loss = cfg.loss.0 == LossKind::Sf;
     let hidden = cfg.hidden;
+    let qat = cfg.qat;
 
     let file_refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
     let loader = ViriBinpackLoader::new_concat_multiple(
@@ -622,8 +632,19 @@ fn run_train(args: &[String]) {
             ])
             .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs| {
-                let l0 = builder.new_affine("l0", 768, hidden);
-                let l1 = builder.new_affine("l1", 2 * hidden, 1);
+                let mut l0 = builder.new_affine("l0", 768, hidden);
+                let mut l1 = builder.new_affine("l1", 2 * hidden, 1);
+                if qat {
+                    // Fake-quantise weights/biases (straight-through estimator) so the
+                    // forward pass matches the exported integer network.
+                    l0.weights = l0.weights.faux_quantise(QA as f32, true);
+                    l0.bias = l0.bias.faux_quantise(QA as f32, true);
+                    l1.weights = l1
+                        .weights
+                        .clip_pass_through_grad(-2.0, 2.0)
+                        .faux_quantise(QB as f32, true);
+                    l1.bias = l1.bias.faux_quantise((QA * QB) as f32, true);
+                }
                 let stm_hidden = l0.forward(stm_inputs).screlu();
                 let ntm_hidden = l0.forward(ntm_inputs).screlu();
                 let hidden_layer = stm_hidden.concat(ntm_hidden);
