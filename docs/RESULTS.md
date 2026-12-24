@@ -556,3 +556,18 @@ with the opening book, so deduplication is unnecessary. The search-verified
 top-k random openings (8 moves in first 20 plies, 50 cp window, 4 candidates,
 256-node candidate search) are enabled by default; the static-eval-only variant
 made games too short/decisive and was replaced.
+
+### Gen-56 harness run (updated defaults: max-eval 1000 + random top-k openings)
+
+- Datagen: 12,000 games, 12 threads, 6,500 nodes, 14.58B nodes, **427.5 s**,
+  1,184,330 positions (2,770 pos/s, 28.1 games/s), w/d/l 5007/2121/4872,
+  unique_pos~=1,182,368 (99.8%).
+- Window: 192 shards, 79.5 MB, 18.49M est. positions. Train: 19.88M positions,
+  16 sb, `max_eval=1000`, quiet filters, 42 s; parity OK (max 22.24 cp).
+- SPRT `[0,5]`, full 6,000 games: 50.33% (2346W/2306L/1348D),
+  **Elo +2.32 ± 7.63**, LLR 0.04 → not promoted at the cap (candidate
+  discarded). State: `NEXT_GEN=57, PROMOTIONS=11, LAST_GEN=56`.
+- This is the best candidate vs the gen-51 incumbent since the plateau (vs
+  −24.5, −22.3, −11.9, +3.5 earlier), consistent with the filter change
+  recovering ~+10–15 Elo of recipe quality, but the true gain is still within
+  the `[0,5]` gate's noise floor.

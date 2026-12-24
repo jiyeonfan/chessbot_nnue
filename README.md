@@ -19,10 +19,10 @@ default) and datagen got search-verified random top-k openings. Gen 56 is next.
 |---|---|
 | Incumbent network | `nets/incumbent.bin` (gen-51, plain `(768 -> 128)x2 -> 1`) |
 | Incumbent SHA-256 | `cae7f8b846c8aba9f844e4a953209b3d220337d96b6d5f6ebb2781e8ac292c79` |
-| Harness state | `NEXT_GEN=56`, `PROMOTIONS=11`, `LAST_GEN=55` (`logs/harness_state.env`) |
+| Harness state | `NEXT_GEN=57`, `PROMOTIONS=11`, `LAST_GEN=56` (`logs/harness_state.env`) |
 | Replay window | up to 192 shards / 512 MB (~18.4M positions held; ~1.23M positions per generation) |
 | SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 3,000-round cap (6,000 games max, ~±8 Elo) |
-| Next run | `./auto_harness.sh -auto` (trains and gates from gen-56) |
+| Next run | `./auto_harness.sh -auto` (trains and gates from gen-57) |
 
 Generation history (`logs/sprt-gen-*.log`):
 
