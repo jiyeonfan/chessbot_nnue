@@ -62,11 +62,25 @@ LR="${HARNESS_LR:-0.001}"
 # Pure eval distillation (the self-play shards already store search eval);
 # blending in noisy low-depth self-play WDL targets hurt held-out accuracy.
 WDL="${HARNESS_WDL:-0.0}"
+# Keep the quiet-position filter: including checks/tactical positions cost
+# 15-70 Elo in pure-eval distillation experiments (docs/RESULTS.md).
+FILTER_CHECK="${HARNESS_FILTER_CHECK:-1}"
+FILTER_TACTICAL="${HARNESS_FILTER_TACTICAL:-1}"
+# Optional alternative architectures: 10 king-bucket inputs (needs more data
+# / tuning; see docs/RESULTS.md) and 8 material output buckets.
+INPUT_BUCKETS="${HARNESS_INPUT_BUCKETS:-0}"
+OUTPUT_BUCKETS="${HARNESS_OUTPUT_BUCKETS:-1}"
+if [ "$INPUT_BUCKETS" = "1" ]; then
+  OUTPUT_BUCKETS=8
+fi
+# Optional warm start from a bullet checkpoint directory (e.g.
+# "$CHECKPOINT_DIR/incumbent"); empty = train from scratch.
+INIT_FROM="${HARNESS_INIT_FROM:-}"
 
-# rounds * 2 games (colour reversed). Under the tightened [0, 5] bound a
-# +25..+80 Elo candidate needs roughly 800-2600 games to accumulate
-# LLR 2.94, so an 800-game cap (400 rounds) rejected nearly all real gains.
-SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-1200}"
+# rounds * 2 games (colour reversed). Retrain noise across seeds is ~7-10
+# Elo and the [0, 5] SPRT has ~+-12.6 Elo resolution at 2400 games, so the
+# cap is 3000 rounds (6000 games, ~+-8 Elo) to avoid promoting noise.
+SPRT_ROUNDS="${HARNESS_SPRT_ROUNDS:-3000}"
 SPRT_CONCURRENCY="${HARNESS_SPRT_CONCURRENCY:-6}"
 SPRT_NODES="${HARNESS_SPRT_NODES:-5000}"
 SPRT_TC="${HARNESS_SPRT_TC:-10+0.1}"
@@ -152,7 +166,10 @@ train_extra=()
 if [ -n "$BATCHES_PER_SB" ]; then
   train_extra=(--batches-per-superbatch "$BATCHES_PER_SB")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS"
+if [ -n "$INIT_FROM" ]; then
+  train_extra+=(--init-from "$INIT_FROM")
+fi
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS filters=$FILTER_CHECK/$FILTER_TACTICAL input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
@@ -166,6 +183,10 @@ log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$T
   --min-ply "$MIN_PLY" \
   --lr "$LR" \
   --wdl "$WDL" \
+  --filter-check "$FILTER_CHECK" \
+  --filter-tactical "$FILTER_TACTICAL" \
+  --input-buckets "$INPUT_BUCKETS" \
+  --output-buckets "$OUTPUT_BUCKETS" \
   "${train_extra[@]}" >>"$GEN_LOG" 2>&1
 
 if [ ! -s "$CANDIDATE" ]; then
@@ -216,6 +237,9 @@ if grep -q "H1 was accepted" "$SPRT_LOG"; then
   fi
   cp "$CANDIDATE" "$INCUMBENT"
   cp "$CANDIDATE" "$ARCHIVE_DIR/incumbent-gen${GEN}.bin"
+  # Keep the promoted checkpoint available for optional warm starts.
+  rm -rf "$CHECKPOINT_DIR/incumbent"
+  cp -r "$CKPT_DIR" "$CHECKPOINT_DIR/incumbent"
   PROMOTIONS=$((PROMOTIONS + 1))
   log "promote: H1 accepted, candidate -> $INCUMBENT (sha256=$cand_sha), total promotions=$PROMOTIONS"
 else
