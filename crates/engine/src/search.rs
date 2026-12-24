@@ -8,7 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cozy_chess::{BitBoard, Board, Color, File, Move, Piece, Square};
+use cozy_chess::{
+    get_bishop_moves, get_bishop_rays, get_king_moves, get_knight_moves, get_line_rays,
+    get_pawn_attacks, get_pawn_quiets, get_rook_moves, get_rook_rays, BitBoard, Board, Color,
+    File, Move, Piece, PieceMoves, Rank, Square,
+};
 
 use crate::eval::{self, MATERIAL};
 use crate::nnue::{Accumulator, Network, HIDDEN_SIZE};
@@ -291,11 +295,12 @@ impl Searcher {
 
         let root_key = self.board.hash();
         let tt_move = self.tt.probe(root_key, 0).and_then(|p| unpack_move(p.mv));
+        let root_stm = self.board.side_to_move() as usize;
         for i in 0..root_count {
             let mv = self.move_buf[0][i];
             let meta = self.meta_buf[0][i];
             self.score_buf[0][i] = score_move_meta(
-                &self.board,
+                root_stm,
                 mv,
                 meta,
                 tt_move,
@@ -735,7 +740,7 @@ impl Searcher {
             // back from the fresh stack copy caused a wide store-forwarding
             // stall on every node.
             board_stack[ply] = board.clone();
-            board.play_unchecked(mv);
+            board.play_unchecked_known(mv, meta_moved(meta), meta_victim(meta), is_castle);
             let key = board.hash();
             key_stack[ply + 1] = key;
             // Start the child's TT fetch now: the accumulator update below
@@ -882,32 +887,38 @@ impl Searcher {
             return if self.board.checkers().is_empty() { 0 } else { -MATE_SCORE + ply as i32 };
         }
 
+        let stm = self.board.side_to_move() as usize;
         for i in 0..count {
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
             let score =
-                score_move_meta(&self.board, mv, meta, tt_move, &self.killers[ply], &self.history);
+                score_move_meta(stm, mv, meta, tt_move, &self.killers[ply], &self.history);
             self.score_buf[ply][i] = score;
         }
 
         let alpha_orig = alpha;
         let mut best_score = -INF;
         let mut best_move = NULL_MOVE;
-        let stm = self.board.side_to_move() as usize;
         let mut moves_tried = 0usize;
 
         for i in 0..count {
             // Selection sort: bring the highest-scoring remaining move forward.
+            // The running best stays in a register so each comparison is a
+            // single load.
             let mut best_i = i;
+            let mut best = self.score_buf[ply][i];
             for j in (i + 1)..count {
-                if self.score_buf[ply][j] > self.score_buf[ply][best_i] {
+                let s = self.score_buf[ply][j];
+                if s > best {
+                    best = s;
                     best_i = j;
                 }
             }
             if best_i != i {
                 self.move_buf[ply].swap(i, best_i);
-                self.score_buf[ply].swap(i, best_i);
                 self.meta_buf[ply].swap(i, best_i);
+                let old = std::mem::replace(&mut self.score_buf[ply][i], best);
+                self.score_buf[ply][best_i] = old;
             }
 
             let mv = self.move_buf[ply][i];
@@ -1006,32 +1017,35 @@ impl Searcher {
             best_score = -INF;
         }
 
-        let mut count = 0usize;
+        let count;
         {
             let board = &self.board;
             let their_occ = board.colors(!board.side_to_move());
             let moves = &mut self.move_buf[ply];
             let metas = &mut self.meta_buf[ply];
-            board.generate_moves(|pm| {
-                let piece = pm.piece;
-                for mv in pm {
-                    if count < MAX_MOVES {
-                        let is_capture = their_occ.has(mv.to);
-                        let is_ep = piece == Piece::Pawn && mv.from.file() != mv.to.file();
-                        if in_check || is_capture || is_ep || mv.promotion.is_some() {
+            if in_check {
+                let mut n = 0usize;
+                board.generate_moves(|pm| {
+                    let piece = pm.piece;
+                    for mv in pm {
+                        if n < MAX_MOVES {
+                            let is_capture = their_occ.has(mv.to);
                             let victim = if is_capture {
                                 victim_piece_occupied(board, mv.to)
                             } else {
                                 None
                             };
-                            moves[count] = mv;
-                            metas[count] = pack_meta(piece, victim, false);
-                            count += 1;
+                            moves[n] = mv;
+                            metas[n] = pack_meta(piece, victim, false);
+                            n += 1;
                         }
                     }
-                }
-                false
-            });
+                    false
+                });
+                count = n;
+            } else {
+                count = generate_tactical_moves(board, their_occ, moves, metas);
+            }
         }
 
         // Tactical-only filtering happened during move generation above so
@@ -1043,11 +1057,12 @@ impl Searcher {
             }
             return best_score;
         }
+        let stm = self.board.side_to_move() as usize;
         for i in 0..kept {
             let mv = self.move_buf[ply][i];
             let meta = self.meta_buf[ply][i];
             self.score_buf[ply][i] = score_move_meta(
-                &self.board,
+                stm,
                 mv,
                 meta,
                 tt_move,
@@ -1058,15 +1073,19 @@ impl Searcher {
 
         for i in 0..kept {
             let mut best_i = i;
+            let mut best = self.score_buf[ply][i];
             for j in (i + 1)..kept {
-                if self.score_buf[ply][j] > self.score_buf[ply][best_i] {
+                let s = self.score_buf[ply][j];
+                if s > best {
+                    best = s;
                     best_i = j;
                 }
             }
             if best_i != i {
                 self.move_buf[ply].swap(i, best_i);
-                self.score_buf[ply].swap(i, best_i);
                 self.meta_buf[ply].swap(i, best_i);
+                let old = std::mem::replace(&mut self.score_buf[ply][i], best);
+                self.score_buf[ply][best_i] = old;
             }
 
             let mv = self.move_buf[ply][i];
@@ -1112,31 +1131,200 @@ fn pack_meta(moved: Piece, victim: Option<Piece>, quiet: bool) -> u8 {
     (moved as u8) | (victim_bits << 3) | if quiet { META_QUIET } else { 0 }
 }
 
+/// Decode tables for the 3-bit fields packed by [`pack_meta`]. A table load
+/// replaces the branchy match on every hot-path decode.
+const MOVED_LUT: [Piece; 8] = [
+    Piece::Pawn,
+    Piece::Knight,
+    Piece::Bishop,
+    Piece::Rook,
+    Piece::Queen,
+    Piece::King,
+    Piece::Pawn,
+    Piece::Pawn,
+];
+
+const VICTIM_LUT: [Option<Piece>; 8] = [
+    None,
+    Some(Piece::Pawn),
+    Some(Piece::Knight),
+    Some(Piece::Bishop),
+    Some(Piece::Rook),
+    Some(Piece::Queen),
+    Some(Piece::King),
+    None,
+];
+
 #[inline(always)]
 fn meta_moved(meta: u8) -> Piece {
-    match meta & 7 {
-        0 => Piece::Pawn,
-        1 => Piece::Knight,
-        2 => Piece::Bishop,
-        3 => Piece::Rook,
-        4 => Piece::Queen,
-        5 => Piece::King,
-        _ => unreachable!("invalid moved piece metadata"),
-    }
+    MOVED_LUT[(meta & 7) as usize]
 }
 
 #[inline(always)]
 fn meta_victim(meta: u8) -> Option<Piece> {
-    match (meta >> 3) & 7 {
-        0 => None,
-        1 => Some(Piece::Pawn),
-        2 => Some(Piece::Knight),
-        3 => Some(Piece::Bishop),
-        4 => Some(Piece::Rook),
-        5 => Some(Piece::Queen),
-        6 => Some(Piece::King),
-        _ => unreachable!("invalid victim piece metadata"),
+    VICTIM_LUT[((meta >> 3) & 7) as usize]
+}
+
+/// Appends tactical pawn moves (`mv` in `PieceMoves`) with the metadata
+/// expected by quiescence search.
+#[inline(always)]
+fn push_tactical_moves(
+    board: &Board,
+    their_occ: BitBoard,
+    piece: Piece,
+    from: Square,
+    to: BitBoard,
+    moves: &mut [Move; MAX_MOVES],
+    metas: &mut [u8; MAX_MOVES],
+    count: &mut usize,
+) {
+    for mv in (PieceMoves { piece, from, to }) {
+        if *count < MAX_MOVES {
+            let victim = if their_occ.has(mv.to) {
+                victim_piece_occupied(board, mv.to)
+            } else {
+                None
+            };
+            moves[*count] = mv;
+            metas[*count] = pack_meta(piece, victim, false);
+            *count += 1;
+        }
     }
+}
+
+/// Generates legal captures, en-passant captures and promotions for a
+/// position not in check, in the same order as `Board::generate_moves`
+/// filtered to those moves. Quiescence search never searches quiet moves in
+/// this case, so skipping their generation saves most of the movegen work.
+#[inline]
+fn generate_tactical_moves(
+    board: &Board,
+    their_occ: BitBoard,
+    moves: &mut [Move; MAX_MOVES],
+    metas: &mut [u8; MAX_MOVES],
+) -> usize {
+    let color = board.side_to_move();
+    let their_pieces = board.colors(!color);
+    let our_king = board.king(color);
+    let pinned = board.pinned();
+    let blockers = board.occupied();
+    let pinned_ray_moves = |piece: Square| get_line_rays(our_king, piece);
+    let mut count = 0usize;
+
+    // Pawns: non-pinned then pinned, then en passant last.
+    let pawns = board.colored_pieces(color, Piece::Pawn);
+    let promo_mask = Rank::Eighth.relative_to(color).bitboard();
+    for piece in pawns & !pinned {
+        let to = (get_pawn_attacks(piece, color) & their_pieces)
+            | (get_pawn_quiets(piece, color, blockers) & promo_mask);
+        if !to.is_empty() {
+            push_tactical_moves(
+                board, their_occ, Piece::Pawn, piece, to, moves, metas, &mut count,
+            );
+        }
+    }
+    for piece in pawns & pinned {
+        let to = ((get_pawn_attacks(piece, color) & their_pieces)
+            | (get_pawn_quiets(piece, color, blockers) & promo_mask))
+            & pinned_ray_moves(piece);
+        if !to.is_empty() {
+            push_tactical_moves(
+                board, their_occ, Piece::Pawn, piece, to, moves, metas, &mut count,
+            );
+        }
+    }
+    if let Some(en_passant) = board.en_passant() {
+        let their_diagonal_sliders = their_pieces
+            & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen));
+        let their_orthogonal_sliders = their_pieces
+            & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen));
+        let dest = Square::new(en_passant, Rank::Third.relative_to(!color));
+        let victim = Square::new(en_passant, Rank::Fourth.relative_to(!color));
+        for piece in get_pawn_attacks(dest, !color) & pawns {
+            let b = blockers ^ victim.bitboard() ^ piece.bitboard() | dest.bitboard();
+            if !(get_bishop_rays(our_king) & their_diagonal_sliders).is_empty()
+                && !(get_bishop_moves(our_king, b) & their_diagonal_sliders).is_empty()
+            {
+                continue;
+            }
+            if !(get_rook_rays(our_king) & their_orthogonal_sliders).is_empty()
+                && !(get_rook_moves(our_king, b) & their_orthogonal_sliders).is_empty()
+            {
+                continue;
+            }
+            if count < MAX_MOVES {
+                moves[count] = Move { from: piece, to: dest, promotion: None };
+                metas[count] = pack_meta(Piece::Pawn, None, false);
+                count += 1;
+            }
+        }
+    }
+
+    // Knights: pinned knights cannot move without leaving the king in check.
+    for piece in board.colored_pieces(color, Piece::Knight) & !pinned {
+        let to = get_knight_moves(piece) & their_pieces;
+        if !to.is_empty() {
+            push_tactical_moves(
+                board, their_occ, Piece::Knight, piece, to, moves, metas, &mut count,
+            );
+        }
+    }
+
+    // Sliding pieces: bishops, rooks, queens.
+    macro_rules! add_sliders {
+        ($piece_type:expr, $attacks:expr) => {{
+            let pieces = board.colored_pieces(color, $piece_type);
+            for piece in pieces & !pinned {
+                let to = $attacks(piece, blockers) & their_pieces;
+                if !to.is_empty() {
+                    push_tactical_moves(
+                        board, their_occ, $piece_type, piece, to, moves, metas, &mut count,
+                    );
+                }
+            }
+            for piece in pieces & pinned {
+                let to = $attacks(piece, blockers) & their_pieces & pinned_ray_moves(piece);
+                if !to.is_empty() {
+                    push_tactical_moves(
+                        board, their_occ, $piece_type, piece, to, moves, metas, &mut count,
+                    );
+                }
+            }
+        }};
+    }
+    add_sliders!(Piece::Bishop, get_bishop_moves);
+    add_sliders!(Piece::Rook, get_rook_moves);
+    add_sliders!(Piece::Queen, |sq, b| {
+        get_bishop_moves(sq, b) | get_rook_moves(sq, b)
+    });
+
+    // King: only safe captures are tactical. Castling is always quiet and is
+    // never searched by quiescence; check evasions take the full-generator path.
+    let their_bishops_queens = their_pieces & (board.pieces(Piece::Bishop) | board.pieces(Piece::Queen));
+    let their_rooks_queens = their_pieces & (board.pieces(Piece::Rook) | board.pieces(Piece::Queen));
+    let their_knights = their_pieces & board.pieces(Piece::Knight);
+    let their_king = their_pieces & board.pieces(Piece::King);
+    let their_pawns = their_pieces & board.pieces(Piece::Pawn);
+    let mut king_to = BitBoard::EMPTY;
+    for to in get_king_moves(our_king) & their_pieces {
+        let b = blockers ^ our_king.bitboard() | to.bitboard();
+        if !(get_bishop_moves(to, b) & their_bishops_queens).is_empty()
+            || !(get_rook_moves(to, b) & their_rooks_queens).is_empty()
+            || !(get_knight_moves(to) & their_knights).is_empty()
+            || !(get_king_moves(to) & their_king).is_empty()
+            || !(get_pawn_attacks(to, color) & their_pawns).is_empty()
+        {
+            continue;
+        }
+        king_to |= to.bitboard();
+    }
+    if !king_to.is_empty() {
+        push_tactical_moves(
+            board, their_occ, Piece::King, our_king, king_to, moves, metas, &mut count,
+        );
+    }
+
+    count
 }
 
 /// Identifies the piece on an occupied square without the linear
@@ -1172,7 +1360,7 @@ fn victim_piece(board: &Board, to: Square, their_occ: BitBoard) -> Option<Piece>
 
 #[inline(always)]
 fn score_move_meta(
-    board: &Board,
+    stm: usize,
     mv: Move,
     meta: u8,
     tt_move: Option<Move>,
@@ -1181,6 +1369,18 @@ fn score_move_meta(
 ) -> i32 {
     if Some(mv) == tt_move {
         return 2_000_000;
+    }
+    // Quiet moves dominate the move list: skip victim/promotion decoding
+    // entirely for them. History scores are maintained within
+    // [0, 800_000] by the cutoff update, so no clamp is needed.
+    if meta & META_QUIET != 0 {
+        if mv == killers[0] {
+            return 900_000;
+        }
+        if mv == killers[1] {
+            return 890_000;
+        }
+        return history[stm][mv.from as usize][mv.to as usize];
     }
     let moved = meta_moved(meta);
     let victim = meta_victim(meta);
@@ -1207,8 +1407,7 @@ fn score_move_meta(
     if mv == killers[1] {
         return 890_000;
     }
-    let stm = board.side_to_move() as usize;
-    history[stm][mv.from as usize][mv.to as usize].clamp(-900_000, 800_000)
+    history[stm][mv.from as usize][mv.to as usize]
 }
 
 #[cfg(test)]
@@ -1318,6 +1517,73 @@ mod tests {
             let res = s.search(&board, &[], &limits);
             assert!(res.best_move.is_some(), "no move for {fen}");
             s.clear_state();
+        }
+    }
+
+    #[test]
+    fn tactical_move_gen_matches_filtered_legal_gen() {
+        let check = |board: &Board| {
+            if !board.checkers().is_empty() {
+                return;
+            }
+            let their_occ = board.colors(!board.side_to_move());
+            let mut expected = Vec::new();
+            let mut expected_meta = Vec::new();
+            board.generate_moves(|pm| {
+                for mv in pm {
+                    let is_capture = their_occ.has(mv.to);
+                    let is_ep =
+                        pm.piece == Piece::Pawn && mv.from.file() != mv.to.file();
+                    if is_capture || is_ep || mv.promotion.is_some() {
+                        let victim = if is_capture {
+                            victim_piece_occupied(board, mv.to)
+                        } else {
+                            None
+                        };
+                        expected.push(mv);
+                        expected_meta.push(pack_meta(pm.piece, victim, false));
+                    }
+                }
+                false
+            });
+            let mut moves = [NULL_MOVE; MAX_MOVES];
+            let mut metas = [0u8; MAX_MOVES];
+            let n = generate_tactical_moves(board, their_occ, &mut moves, &mut metas);
+            assert_eq!(&moves[..n], &expected[..], "moves differ in {board}");
+            assert_eq!(&metas[..n], &expected_meta[..], "metas differ in {board}");
+        };
+
+        // Position-rich cases: en passant, pins, promotions, checks.
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "8/P6k/8/8/8/8/8/K7 w - - 0 1",
+            "1r5k/P7/8/8/8/8/8/K7 w - - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        ] {
+            let board: Board = fen.parse().unwrap();
+            check(&board);
+        }
+
+        let mut board = Board::startpos();
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..4000 {
+            check(&board);
+            let mut legal = Vec::new();
+            board.generate_moves(|pm| {
+                legal.extend(pm);
+                false
+            });
+            if legal.is_empty() || board.halfmove_clock() > 70 {
+                board = Board::startpos();
+                continue;
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mv = legal[(rng as usize) % legal.len()];
+            board.play_unchecked(mv);
         }
     }
 
