@@ -18,7 +18,7 @@ use bullet_lib::{
     },
     nn::{
         optimiser::{AdamW, AdamWParams},
-        InitSettings, Shape,
+        InitSettings, ModelNode, Shape,
     },
     trainer::{
         save::SavedFormat,
@@ -39,6 +39,48 @@ const HIDDEN_SIZE: usize = 128;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
+
+/// Stockfish nnue-pytorch win-probability mapping constants (`LossParams`).
+const SF_IN_OFFSET: f32 = 285.2706341467852;
+const SF_IN_SCALING: f32 = 295.6539508488627;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LossKind {
+    /// Plain squared error on `sigmoid(net)` vs `sigmoid(eval / SCALE)`.
+    Mse,
+    /// Stockfish nnue-pytorch style: power-law error with smooth asymmetry
+    /// penalty, using the offset/scaled win-probability output mapping.
+    Sf,
+}
+
+/// Parameters for the `sf` loss (set once from CLI args; bullet's LossFn is a
+/// plain function pointer, so the values live in a OnceLock).
+static SF_LOSS_PARAMS: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+
+fn sf_loss_params() -> (f32, f32) {
+    *SF_LOSS_PARAMS.get().unwrap_or(&(2.434, 0.2287))
+}
+
+fn loss_mse<'a>(output: ModelNode<'a>, target: ModelNode<'a>) -> ModelNode<'a> {
+    output.sigmoid().squared_error(target)
+}
+
+fn loss_sf<'a>(output: ModelNode<'a>, target: ModelNode<'a>) -> ModelNode<'a> {
+    let (pow_exp, asymmetry) = sf_loss_params();
+    // qf = 0.5 * (1 + sigmoid((s - off)/scale) - sigmoid((-s - off)/scale))
+    let s = output * SCALE as f32;
+    let q = (s - SF_IN_OFFSET) / SF_IN_SCALING;
+    let qm = ((s * -1.0) - SF_IN_OFFSET) / SF_IN_SCALING;
+    let qf = (q.sigmoid() - qm.sigmoid() + 1.0) * 0.5;
+    let err = qf.power_error(target, pow_exp);
+    if asymmetry != 0.0 {
+        // Smooth step approximating Stockfish's (qf > pt) indicator.
+        let over = ((qf - target) * 20.0).sigmoid();
+        err * (over * asymmetry + 1.0)
+    } else {
+        err
+    }
+}
 
 /// 10 king buckets matching the engine's `ChessBucketsMirrored` layout.
 #[rustfmt::skip]
@@ -74,6 +116,12 @@ fn usage() {
            --min-ply N             filter: minimum ply (default 16)\n\
            --filter-check BOOL     filter: skip positions in check (default true)\n\
            --filter-tactical BOOL  filter: skip positions after captures/promotions (default true)\n\
+           --max-eval CP           filter: skip positions with |eval| >= CP (default 31339)\n\
+           --min-pieces N          filter: skip positions with fewer than N pieces (default 4)\n\
+           --random-skip PROB      filter: randomly skip positions with probability PROB (default 0)\n\
+           --loss KIND             loss: mse (default) or sf (Stockfish-style power/asymmetric)\n\
+           --loss-pow F            sf loss power exponent (default 2.434)\n\
+           --loss-asym F           sf loss asymmetry (default 0.2287)\n\
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
            --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
@@ -103,6 +151,10 @@ struct TrainArgs {
     min_ply: u32,
     filter_check: bool,
     filter_tactical: bool,
+    max_eval: u32,
+    min_pieces: u32,
+    random_skip: f32,
+    loss: (LossKind, f32, f32),
     init_from: Option<String>,
     input_buckets: bool,
     output_buckets: usize,
@@ -127,6 +179,10 @@ impl Default for TrainArgs {
             min_ply: 16,
             filter_check: true,
             filter_tactical: true,
+            max_eval: 31_339,
+            min_pieces: 4,
+            random_skip: 0.0,
+            loss: (LossKind::Mse, 2.434f32, 0.2287f32),
             init_from: None,
             input_buckets: false,
             output_buckets: 1,
@@ -167,6 +223,21 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--min-ply" => cfg.min_ply = next().parse().unwrap_or(16),
             "--filter-check" => cfg.filter_check = parse_bool(&next()),
             "--filter-tactical" => cfg.filter_tactical = parse_bool(&next()),
+            "--max-eval" => cfg.max_eval = next().parse().unwrap_or(31_339),
+            "--min-pieces" => cfg.min_pieces = next().parse().unwrap_or(4),
+            "--random-skip" => cfg.random_skip = next().parse().unwrap_or(0.0),
+            "--loss" => {
+                cfg.loss.0 = match next().as_str() {
+                    "mse" => LossKind::Mse,
+                    "sf" => LossKind::Sf,
+                    other => {
+                        eprintln!("error: --loss must be 'mse' or 'sf', got '{other}'");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--loss-pow" => cfg.loss.1 = next().parse().unwrap_or(2.434),
+            "--loss-asym" => cfg.loss.2 = next().parse().unwrap_or(0.2287),
             "--init-from" => cfg.init_from = Some(next()),
             "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
@@ -245,7 +316,7 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
@@ -255,6 +326,10 @@ fn run_train(args: &[String]) {
         cfg.output_buckets,
         cfg.filter_check,
         cfg.filter_tactical,
+        cfg.max_eval,
+        cfg.min_pieces,
+        cfg.random_skip,
+        cfg.loss.0,
         cfg.init_from.as_deref().unwrap_or("-")
     );
 
@@ -291,7 +366,15 @@ fn run_train(args: &[String]) {
     // them filtered out (overridable with --filter-check/--filter-tactical).
     filter.filter_check = cfg.filter_check;
     filter.filter_tactical = cfg.filter_tactical;
+    filter.max_eval = cfg.max_eval;
+    filter.min_pieces = cfg.min_pieces;
+    if cfg.random_skip > 0.0 {
+        filter.random_fen_skipping = true;
+        filter.random_fen_skip_probability = f64::from(cfg.random_skip);
+    }
     let filter = ViriFilter::Builtin(filter);
+    let _ = SF_LOSS_PARAMS.set((cfg.loss.1, cfg.loss.2));
+    let use_sf_loss = cfg.loss.0 == LossKind::Sf;
 
     let file_refs: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
     let loader = ViriBinpackLoader::new_concat_multiple(
@@ -325,7 +408,7 @@ fn run_train(args: &[String]) {
                 SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
                 SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
             ])
-            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0f = builder.new_weights(
                     "l0f",
@@ -364,7 +447,7 @@ fn run_train(args: &[String]) {
                 SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
                 SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
             ])
-            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
                 let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
@@ -391,7 +474,7 @@ fn run_train(args: &[String]) {
                 SavedFormat::id("l1w").round().quantise::<i16>(QB),
                 SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
             ])
-            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
             .build(|builder, stm_inputs, ntm_inputs| {
                 let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
                 let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);

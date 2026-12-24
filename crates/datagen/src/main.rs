@@ -13,7 +13,8 @@ use std::thread;
 use std::time::Instant;
 
 use engine::cozy_chess::{self, Board, Color, Move, Piece, Rank, Square};
-use engine::nnue::Network;
+use engine::eval;
+use engine::nnue::{Accumulator, Network};
 use engine::search::{Searcher, SearchLimits};
 use viriformat::chess::board::{Board as VBoard, DrawType, GameOutcome, WinType};
 use viriformat::chess::chessmove::{Move as VMove, MoveFlags};
@@ -34,6 +35,11 @@ struct Config {
     max_plies: usize,
     win_adj: i32,
     draw_adj: i32,
+    win_streak: i32,
+    opening_random_moves: u32,
+    opening_random_max_ply: u32,
+    opening_margin: i32,
+    opening_candidates: u32,
     quiet: bool,
 }
 
@@ -51,6 +57,11 @@ impl Default for Config {
             max_plies: 400,
             win_adj: 2000,
             draw_adj: 8,
+            win_streak: 6,
+            opening_random_moves: 8,
+            opening_random_max_ply: 20,
+            opening_margin: 50,
+            opening_candidates: 4,
             quiet: false,
         }
     }
@@ -71,7 +82,12 @@ fn usage() {
            --eval PATH      optional NNUE quantised .bin (default: handcrafted eval)\n\
            --max-plies N    adjudicate as draw after N plies (default 400)\n\
            --win-adj CP     early win adjudication threshold (default 2000)\n\
+           --win-streak N   consecutive plies above --win-adj before adjudicating (default 6)\n\
            --draw-adj CP    early draw adjudication threshold (default 8)\n\
+           --opening-random-moves N       random top-k opening moves per game (default 8, 0 = none)\n\
+           --opening-random-max-ply N     opening window in plies (default 20)\n\
+           --opening-margin CP            top-k window around the best static eval (default 50)\n\
+           --opening-candidates N         maximum candidate moves in the window (default 4)\n\
            --quiet          suppress progress output\n\
            --help"
     );
@@ -101,7 +117,18 @@ fn parse_args() -> Config {
             "--eval" => cfg.eval = Some(next()),
             "--max-plies" => cfg.max_plies = next().parse().unwrap_or(400).max(4),
             "--win-adj" => cfg.win_adj = next().parse().unwrap_or(2000),
+            "--win-streak" => cfg.win_streak = next().parse().unwrap_or(6).max(1),
             "--draw-adj" => cfg.draw_adj = next().parse().unwrap_or(8),
+            "--opening-random-moves" => {
+                cfg.opening_random_moves = next().parse().unwrap_or(8)
+            }
+            "--opening-random-max-ply" => {
+                cfg.opening_random_max_ply = next().parse().unwrap_or(20)
+            }
+            "--opening-margin" => cfg.opening_margin = next().parse().unwrap_or(50),
+            "--opening-candidates" => {
+                cfg.opening_candidates = next().parse().unwrap_or(4).max(1)
+            }
             "--quiet" => cfg.quiet = true,
             "--help" | "-h" => {
                 usage();
@@ -352,23 +379,126 @@ fn is_insufficient_material(board: &Board) -> bool {
     false
 }
 
-fn legal_move_at(board: &Board, index: usize) -> Option<Move> {
-    let mut moves = [Move { from: Square::A1, to: Square::A1, promotion: None }; 256];
+/// Deterministic 64-bit finaliser (SplitMix64) used by the HyperLogLog sketch.
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// HyperLogLog cardinality estimator (2^14 registers, ~1.6% relative error)
+/// used to report how many distinct positions a datagen run recorded.
+struct HyperLogLog {
+    regs: Vec<u8>,
+}
+
+impl HyperLogLog {
+    const PRECISION: u32 = 14;
+
+    fn new() -> Self {
+        Self { regs: vec![0u8; 1 << Self::PRECISION] }
+    }
+
+    #[inline]
+    fn add(&mut self, hash: u64) {
+        let h = mix64(hash);
+        let idx = (h & ((1 << Self::PRECISION) - 1)) as usize;
+        let w = h >> Self::PRECISION;
+        let rank = if w == 0 {
+            (64 - Self::PRECISION) as u8 + 1
+        } else {
+            (w.leading_zeros() - Self::PRECISION) as u8 + 1
+        };
+        if rank > self.regs[idx] {
+            self.regs[idx] = rank;
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for (a, b) in self.regs.iter_mut().zip(other.regs.iter()) {
+            if *b > *a {
+                *a = *b;
+            }
+        }
+    }
+
+    fn estimate(&self) -> u64 {
+        let m = self.regs.len() as f64;
+        let zeros = self.regs.iter().filter(|&&r| r == 0).count() as f64;
+        let alpha = 0.7213 / (1.0 + 1.079 / m);
+        let sum: f64 = self.regs.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
+        let raw = alpha * m * m / sum;
+        // Small-range correction (linear counting) when many registers are empty.
+        if raw <= 2.5 * m && zeros > 0.0 {
+            (m * (m / zeros).ln()).round() as u64
+        } else {
+            raw.round() as u64
+        }
+    }
+}
+
+/// Picks a random move among the top `candidates` legal moves by static
+/// evaluation that lie within `margin` cp of the best static move. This is
+/// the chessprogramming/Stockfish `random_multi_pv` + `random_multi_pv_diff`
+/// opening-diversity scheme, using the static eval as a cheap move score.
+fn random_top_move(
+    net: Option<&Network>,
+    board: &Board,
+    rng: &mut Rng,
+    candidates: u32,
+    margin: i32,
+) -> Option<Move> {
+    let mut legal = [Move { from: Square::A1, to: Square::A1, promotion: None }; 256];
     let mut count = 0usize;
     board.generate_moves(|pm| {
         for mv in pm {
-            if count < moves.len() {
-                moves[count] = mv;
+            if count < legal.len() {
+                legal[count] = mv;
                 count += 1;
             }
         }
         false
     });
     if count == 0 {
-        None
-    } else {
-        Some(moves[index % count])
+        return None;
     }
+    if candidates <= 1 {
+        return Some(legal[0]);
+    }
+    let mut scored: Vec<(i32, Move)> = Vec::with_capacity(count);
+    for &mv in &legal[..count] {
+        let mut child = board.clone();
+        child.play_unchecked(mv);
+        let stm = child.side_to_move();
+        let value = match child.status() {
+            cozy_chess::GameStatus::Ongoing => match net {
+                Some(n) => {
+                    let mut acc = [Accumulator::default(); 2];
+                    n.init_accumulators(&child, &mut acc);
+                    n.evaluate(&child, &acc[stm as usize], &acc[1 - stm as usize])
+                }
+                None => eval::evaluate(&child),
+            },
+            cozy_chess::GameStatus::Won => return Some(mv), // immediate mate
+            cozy_chess::GameStatus::Drawn => 0,
+        };
+        // Negate: `value` is from the child side to move (the opponent).
+        scored.push((-value, mv));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let best = scored[0].0;
+    let mut pool: Vec<Move> = scored
+        .iter()
+        .filter(|(s, _)| *s >= best - margin)
+        .take(candidates as usize)
+        .map(|&(_, mv)| mv)
+        .collect();
+    if pool.is_empty() {
+        pool.push(scored[0].1);
+    }
+    Some(pool[rng.range(pool.len() as u64) as usize])
 }
 
 fn make_viri_game(board: &Board, moves: &[(VMove, i16)], outcome: GameOutcome) -> Game {
@@ -386,31 +516,21 @@ fn play_game(
     book: &Book,
     rng: &mut Rng,
     cfg: &Config,
-) -> (Game, Stats) {
-    // Pick a book position and play 2-3 random legal opening plies for diversity.
+) -> (Game, Stats, HyperLogLog) {
+    // Pick a random opening-book position. Opening diversity comes from
+    // randomized top-k moves during the first plies of each game (Stockfish
+    // gensfen style) instead of uniformly random opening plies.
     let start = book.random_board(rng);
     let mut board = start;
     let mut history: Vec<u64> = Vec::with_capacity(cfg.max_plies + 16);
     let mut counts: HashMap<u64, u32> = HashMap::new();
     counts.insert(board.hash(), 1);
-
-    let random_plies = 2 + rng.range(2) as usize;
-    for _ in 0..random_plies {
-        let Some(mv) = legal_move_at(&board, rng.next_u64() as usize) else {
-            break;
-        };
-        history.push(board.hash());
-        board.play_unchecked(mv);
-        if board.status() != cozy_chess::GameStatus::Ongoing {
-            break;
-        }
-        *counts.entry(board.hash()).or_insert(0) += 1;
-    }
+    let mut hll = HyperLogLog::new();
 
     if board.status() != cozy_chess::GameStatus::Ongoing || is_insufficient_material(&board) {
         // Degenerate opening result: return an empty draw game (no moves).
         let game = make_viri_game(&board, &[], GameOutcome::Draw(DrawType::Adjudication));
-        return (game, Stats { games: 1, draws: 1, ..Default::default() });
+        return (game, Stats { games: 1, draws: 1, ..Default::default() }, hll);
     }
 
     let initial_board = board.clone();
@@ -420,8 +540,9 @@ fn play_game(
     let mut black_eval_streak = 0i32;
     let mut draw_streak = 0i32;
     let mut outcome: Option<GameOutcome> = None;
+    let mut random_moves_left = cfg.opening_random_moves;
 
-    for _ply in 0..cfg.max_plies {
+    for ply in 0..cfg.max_plies {
         let lo = (cfg.nodes * 3 / 4).max(8);
         let hi = (cfg.nodes * 5 / 4).max(lo);
         let soft = lo + rng.range(hi - lo + 1);
@@ -441,17 +562,38 @@ fn play_game(
         };
 
         let stm = board.side_to_move();
+        // Randomized top-k opening move selection (Stockfish gensfen-style):
+        // within the opening window, pick a uniformly random move among the
+        // top candidates within `opening_margin` cp of the best static move.
+        let mut chosen = best;
+        if (ply as u32) < cfg.opening_random_max_ply && random_moves_left > 0 {
+            let remaining_plies = cfg.opening_random_max_ply - ply as u32;
+            if rng.range(u64::from(remaining_plies)) < u64::from(random_moves_left) {
+                random_moves_left -= 1;
+                if let Some(mv) = random_top_move(
+                    searcher.net.as_deref(),
+                    &board,
+                    rng,
+                    cfg.opening_candidates,
+                    cfg.opening_margin,
+                ) {
+                    chosen = mv;
+                }
+            }
+        }
+
         let score_stm = res.score;
         let score_white = if stm == Color::Black { -score_stm } else { score_stm };
         let eval_clamped = score_white.clamp(-30_000, 30_000) as i16;
-        moves.push((to_viri_move(&board, best), eval_clamped));
+        hll.add(board.hash());
+        moves.push((to_viri_move(&board, chosen), eval_clamped));
 
         let mate_found = score_stm.abs() > 29_000;
         let forced_winner_white = score_stm > 0 && stm == Color::White
             || score_stm < 0 && stm == Color::Black;
 
         history.push(board.hash());
-        board.play_unchecked(best);
+        board.play_unchecked(chosen);
         let key = board.hash();
         let count = counts.entry(key).or_insert(0);
         *count += 1;
@@ -494,14 +636,14 @@ fn play_game(
         if score_white >= cfg.win_adj {
             white_eval_streak += 1;
             black_eval_streak = 0;
-            if white_eval_streak >= 6 {
+            if white_eval_streak >= cfg.win_streak {
                 outcome = Some(GameOutcome::WhiteWin(WinType::Adjudication));
                 break;
             }
         } else if score_white <= -cfg.win_adj {
             black_eval_streak += 1;
             white_eval_streak = 0;
-            if black_eval_streak >= 6 {
+            if black_eval_streak >= cfg.win_streak {
                 outcome = Some(GameOutcome::BlackWin(WinType::Adjudication));
                 break;
             }
@@ -533,7 +675,7 @@ fn play_game(
         _ => stats.draws = 1,
     }
     let game = make_viri_game(&initial_board, &moves, outcome);
-    (game, stats)
+    (game, stats, hll)
 }
 
 fn shard_paths(cfg: &Config) -> Vec<String> {
@@ -592,7 +734,7 @@ fn main() {
         let next_game_t = Arc::clone(&next_game);
         let path = paths[tid].clone();
         let seed_t = cfg.seed.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        handles.push(thread::spawn(move || -> (Stats, u64) {
+        handles.push(thread::spawn(move || -> (Stats, u64, HyperLogLog) {
             let t0 = Instant::now();
             let file = File::create(&path).unwrap_or_else(|e| panic!("cannot create '{path}': {e}"));
             let mut writer = BufWriter::with_capacity(1 << 20, file);
@@ -602,6 +744,7 @@ fn main() {
             searcher.print_info = false;
             searcher.reuse_tt_between_searches = true;
             let mut stats = Stats::default();
+            let mut hll = HyperLogLog::new();
             // Dynamic scheduling: threads pull the next game index so they
             // finish together instead of idling behind the slowest shard.
             loop {
@@ -609,7 +752,8 @@ fn main() {
                 if game_idx >= cfg_t.games {
                     break;
                 }
-                let (game, gstats) = play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
+                let (game, gstats, ghll) = play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
+                hll.merge(&ghll);
                 game
                     .serialise_into(&mut writer)
                     .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
@@ -638,15 +782,16 @@ fn main() {
                     path
                 );
             }
-            (stats, ms)
+            (stats, ms, hll)
         }));
     }
 
     let mut total = Stats::default();
+    let mut total_hll = HyperLogLog::new();
     let mut max_ms = 0u64;
     for h in handles {
         match h.join() {
-            Ok((s, ms)) => {
+            Ok((s, ms, hll)) => {
                 total.games += s.games;
                 total.positions += s.positions;
                 total.nodes += s.nodes;
@@ -654,6 +799,7 @@ fn main() {
                 total.black_wins += s.black_wins;
                 total.draws += s.draws;
                 max_ms = max_ms.max(ms);
+                total_hll.merge(&hll);
             }
             Err(_) => {
                 eprintln!("a datagen worker panicked");
@@ -666,7 +812,7 @@ fn main() {
     let games_per_sec_x1000 = total.games * 1_000_000 / elapsed_ms;
     if !cfg.quiet {
         println!(
-            "TOTAL threads={} games={} positions={} nodes={} time={}ms pos/s={} games/s={}.{:03} w/d/l={}/{}/{} (slowest_thread={}ms)",
+            "TOTAL threads={} games={} positions={} nodes={} time={}ms pos/s={} games/s={}.{:03} w/d/l={}/{}/{} unique_pos~={} (slowest_thread={}ms)",
             cfg.threads,
             total.games,
             total.positions,
@@ -678,6 +824,7 @@ fn main() {
             total.white_wins,
             total.draws,
             total.black_wins,
+            total_hll.estimate(),
             max_ms
         );
     }

@@ -45,6 +45,11 @@ DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-12}"
 DATAGEN_GAMES="${HARNESS_GAMES:-12000}"
 DATAGEN_NODES="${HARNESS_NODES:-6500}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
+WIN_STREAK="${HARNESS_WIN_STREAK:-6}"
+OPENING_RANDOM_MOVES="${HARNESS_OPENING_RANDOM_MOVES:-8}"
+OPENING_RANDOM_MAX_PLY="${HARNESS_OPENING_RANDOM_MAX_PLY:-20}"
+OPENING_MARGIN="${HARNESS_OPENING_MARGIN:-50}"
+OPENING_CANDIDATES="${HARNESS_OPENING_CANDIDATES:-4}"
 # With 12 datagen threads, each 12,000-game generation writes 12 shards
 # (~1.3M positions); 192 shards keeps roughly sixteen generations (~87 MB,
 # well under the 512 MB byte cap) in the rolling replay window.
@@ -76,6 +81,14 @@ fi
 # Optional warm start from a bullet checkpoint directory (e.g.
 # "$CHECKPOINT_DIR/incumbent"); empty = train from scratch.
 INIT_FROM="${HARNESS_INIT_FROM:-}"
+# Data-selection filters (Stockfish nnue-pytorch style): skip decided
+# positions / low-material positions / random fraction, and loss function.
+MAX_EVAL="${HARNESS_MAX_EVAL:-31339}"
+MIN_PIECES="${HARNESS_MIN_PIECES:-4}"
+RANDOM_SKIP="${HARNESS_TRAIN_RANDOM_SKIP:-0.0}"
+LOSS="${HARNESS_LOSS:-mse}"
+LOSS_POW="${HARNESS_LOSS_POW:-2.434}"
+LOSS_ASYM="${HARNESS_LOSS_ASYM:-0.2287}"
 
 # rounds * 2 games (colour reversed). Retrain noise across seeds is ~7-10
 # Elo and the [0, 5] SPRT has ~+-12.6 Elo resolution at 2400 games, so the
@@ -126,6 +139,11 @@ log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES threads=$DATAGEN_THREADS
   --out "${SHARD_PREFIX}.vf" \
   --book "$BOOK" \
   --seed "$SEED" \
+  --win-streak "$WIN_STREAK" \
+  --opening-random-moves "$OPENING_RANDOM_MOVES" \
+  --opening-random-max-ply "$OPENING_RANDOM_MAX_PLY" \
+  --opening-margin "$OPENING_MARGIN" \
+  --opening-candidates "$OPENING_CANDIDATES" \
   "${eval_args[@]}" >>"$GEN_LOG" 2>&1
 
 # ---- 2. Rolling replay window ---------------------------------------------
@@ -169,7 +187,7 @@ fi
 if [ -n "$INIT_FROM" ]; then
   train_extra+=(--init-from "$INIT_FROM")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS filters=$FILTER_CHECK/$FILTER_TACTICAL input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
@@ -185,6 +203,12 @@ log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$T
   --wdl "$WDL" \
   --filter-check "$FILTER_CHECK" \
   --filter-tactical "$FILTER_TACTICAL" \
+  --max-eval "$MAX_EVAL" \
+  --min-pieces "$MIN_PIECES" \
+  --random-skip "$RANDOM_SKIP" \
+  --loss "$LOSS" \
+  --loss-pow "$LOSS_POW" \
+  --loss-asym "$LOSS_ASYM" \
   --input-buckets "$INPUT_BUCKETS" \
   --output-buckets "$OUTPUT_BUCKETS" \
   "${train_extra[@]}" >>"$GEN_LOG" 2>&1

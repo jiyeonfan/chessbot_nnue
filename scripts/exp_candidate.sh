@@ -15,6 +15,8 @@ WDL="$5"
 FC="$6"
 FT="$7"
 INIT="$8"
+shift 8
+EXTRA_TRAIN_ARGS=("$@")
 
 NET="nets/exp-${TAG}.bin"
 TRAIN_LOG="logs/exp-train-${TAG}.log"
@@ -40,7 +42,7 @@ fi
   --wdl "$WDL" \
   --filter-check "$FC" \
   --filter-tactical "$FT" \
-  "${init_args[@]}" >"$TRAIN_LOG" 2>&1
+  "${init_args[@]}" "${EXTRA_TRAIN_ARGS[@]}" >"$TRAIN_LOG" 2>&1
 
 sed 's/\x1b\[[0-9;]*m//g' "$TRAIN_LOG" | grep -E "^trainer:|superbatch [0-9]+ \||exported" | tail -3
 
