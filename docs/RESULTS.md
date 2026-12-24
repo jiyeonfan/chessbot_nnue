@@ -571,3 +571,26 @@ made games too short/decisive and was replaced.
   −24.5, −22.3, −11.9, +3.5 earlier), consistent with the filter change
   recovering ~+10–15 Elo of recipe quality, but the true gain is still within
   the `[0,5]` gate's noise floor.
+
+### SWA and soft-skip follow-ups
+
+- `scripts/swa.py` averages raw bullet checkpoints (`raw.bin` = 98,689 f32
+  weights in export order) and quantises them to a plain 128-hidden `.bin`
+  (`QA=255`, `QB=64`). `swa.py --check raw.bin quantised.bin` reproduces
+  bullet's exported weight region byte-identically (the 62 trailing padding
+  bytes in bullet's export are ignored).
+- Trained with `--save-rate 4` on the current window (`max_eval=1000`,
+  seed 2001): averaging checkpoints {4,8,12,16} vs the final single net gave
+  **+11.51 ± 14.73 Elo**; averaging the last two {12,16} gave
+  **+13.47 ± 14.06 Elo** (1,600 games each). Adopted: harness trains with
+  `--save-rate 4`, runs the parity gate, verifies `swa.py --check` against the
+  final checkpoint, then averages the last `HARNESS_SWA_LAST` (2) checkpoints
+  into the candidate (`HARNESS_SWA=1` default; skipped for non-plain or
+  `SUPERBATCHES < 8`).
+- `--smart-skip true` (soft piece-count spline + early-ply acceptance ramp +
+  `--decided-accept 0.3`, using `ViriFilter::Custom`) scored
+  **−203.53 ± 18.12 Elo** vs `max_eval=1000` (1,600 games) — the aggressive
+  early-position subsampling starves the training distribution at our scale.
+  Not adopted (opt-in flag remains, default off).
+- `--save-rate N` is a trainer option; `HARNESS_SWA` / `HARNESS_SWA_LAST`
+  control the harness averaging.

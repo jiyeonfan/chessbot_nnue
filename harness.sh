@@ -92,6 +92,12 @@ RANDOM_SKIP="${HARNESS_TRAIN_RANDOM_SKIP:-0.0}"
 LOSS="${HARNESS_LOSS:-mse}"
 LOSS_POW="${HARNESS_LOSS_POW:-2.434}"
 LOSS_ASYM="${HARNESS_LOSS_ASYM:-0.2287}"
+# Stochastic weight averaging: save checkpoints every SWA_SAVE_RATE
+# superbatches and average the last SWA_LAST checkpoints into the candidate
+# (plain 128-hidden net, SUPERBATCHES >= 8 and divisible by the save rate).
+SWA="${HARNESS_SWA:-1}"
+SWA_LAST="${HARNESS_SWA_LAST:-2}"
+SWA_SAVE_RATE=4
 
 # rounds * 2 games (colour reversed). Retrain noise across seeds is ~7-10
 # Elo and the [0, 5] SPRT has ~+-12.6 Elo resolution at 2400 games, so the
@@ -190,6 +196,13 @@ fi
 if [ -n "$INIT_FROM" ]; then
   train_extra+=(--init-from "$INIT_FROM")
 fi
+swa_active=0
+if [ "$SWA" = "1" ] && [ "$INPUT_BUCKETS" != "1" ] && [ "$OUTPUT_BUCKETS" = "1" ] \
+  && [ "$SUPERBATCHES" -ge 8 ] && [ $((SUPERBATCHES % SWA_SAVE_RATE)) -eq 0 ] \
+  && [ "$SWA_LAST" -ge 1 ]; then
+  swa_active=1
+  train_extra+=(--save-rate "$SWA_SAVE_RATE")
+fi
 log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
@@ -227,6 +240,23 @@ log "train: exported $CANDIDATE sha256=$cand_sha size=$(stat -c %s "$CANDIDATE")
 CKPT_DIR="$CHECKPOINT_DIR/g${GEN}-${SUPERBATCHES}"
 log "parity: checking $CANDIDATE against $CKPT_DIR"
 "$TRAINER" parity "$CKPT_DIR" --net "$CANDIDATE" >>"$GEN_LOG" 2>&1
+
+# ---- 3b. Optional SWA: average the last few checkpoints into the candidate ---
+if [ "$swa_active" = "1" ]; then
+  # Verify that our Python quantisation reproduces bullet's export exactly
+  # (the weight region must be byte-identical; padding bytes are ignored).
+  if ! python3 "$ROOT/scripts/swa.py" --check "$CKPT_DIR/raw.bin" "$CKPT_DIR/quantised.bin" >>"$GEN_LOG" 2>&1; then
+    log "ERROR: SWA quantisation check failed"
+    exit 1
+  fi
+  swa_args=()
+  for ((k = SUPERBATCHES - (SWA_LAST - 1) * SWA_SAVE_RATE; k <= SUPERBATCHES; k += SWA_SAVE_RATE)); do
+    swa_args+=("$CHECKPOINT_DIR/g${GEN}-${k}/raw.bin")
+  done
+  python3 "$ROOT/scripts/swa.py" --out "$CANDIDATE" "${swa_args[@]}" >>"$GEN_LOG" 2>&1
+  cand_sha=$(sha256sum "$CANDIDATE" | awk '{print $1}')
+  log "swa: averaged $(printf '%s ' "${swa_args[@]}") -> $CANDIDATE sha256=$cand_sha"
+fi
 
 # ---- 4. SPRT match: candidate vs incumbent (or PST for gen 1) -------------
 if [ -f "$INCUMBENT" ]; then

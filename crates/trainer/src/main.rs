@@ -34,6 +34,8 @@ use engine::cozy_chess::Board;
 use engine::nnue::{
     Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, OUTPUT_BUCKETS,
 };
+use viriformat::chess::board::Board as VBoard;
+use viriformat::chess::chessmove::Move as VMove;
 
 const HIDDEN_SIZE: usize = 128;
 const SCALE: i32 = 400;
@@ -122,6 +124,9 @@ fn usage() {
            --loss KIND             loss: mse (default) or sf (Stockfish-style power/asymmetric)\n\
            --loss-pow F            sf loss power exponent (default 2.434)\n\
            --loss-asym F           sf loss asymmetry (default 0.2287)\n\
+           --smart-skip BOOL       use Stockfish-style soft skip curves (piececount/ply/decided) (default false)\n\
+           --decided-accept F      smart-skip acceptance for |eval| >= max-eval (default 0.3)\n\
+           --save-rate N           checkpoint every N superbatches (default: only at the end)\n\
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
            --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
@@ -132,6 +137,108 @@ fn usage() {
          \n\
          --help"
     );
+}
+
+/// Configuration for the opt-in Stockfish nnue-pytorch-style soft skip
+/// filter (piece-count spline, soft early-ply ramp, decided-position
+/// acceptance). Passed via `ViriFilter::Custom`, which must be a plain fn
+/// pointer, hence the OnceLock.
+#[derive(Clone, Copy)]
+struct SmartSkipCfg {
+    min_ply: u32,
+    max_eval: u32,
+    min_pieces: u32,
+    filter_check: bool,
+    filter_tactical: bool,
+    random_skip: f32,
+    decided_accept: f32,
+    salt: u64,
+}
+
+static SMART_SKIP_CFG: std::sync::OnceLock<SmartSkipCfg> = std::sync::OnceLock::new();
+
+#[inline]
+fn skip_mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Piecewise-linear interpolation over sorted `(x, y)` points, clamped.
+fn interp(points: &[(f64, f64)], x: f64) -> f64 {
+    if x <= points[0].0 {
+        return points[0].1;
+    }
+    for w in points.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if x <= x1 {
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    points[points.len() - 1].1
+}
+
+/// Stockfish nnue-pytorch-style soft skip filter. Returns `true` to skip.
+fn smart_skip_filter(board: &VBoard, mv: VMove, eval: i16, _wdl: f32) -> bool {
+    let cfg = SMART_SKIP_CFG.get().unwrap();
+    let ply = board.ply();
+    if ply < cfg.min_ply as usize {
+        return true;
+    }
+    let pieces = board.pieces.occupied().count();
+    if pieces < cfg.min_pieces {
+        return true;
+    }
+    if cfg.filter_tactical && board.is_tactical(mv) {
+        return true;
+    }
+    if cfg.filter_check && board.in_check() {
+        return true;
+    }
+    let abs_eval = (i32::from(eval)).unsigned_abs();
+    let base = board.pieces.occupied().inner()
+        ^ ((eval as u16 as u64) << 32)
+        ^ ((ply as u64) << 48)
+        ^ ((mv.from().index() as u64) << 8)
+        ^ ((mv.to().index() as u64) << 16)
+        ^ cfg.salt;
+    let h = skip_mix64(base);
+    // Decided positions (|eval| >= max_eval): keep only decided_accept fraction.
+    if abs_eval >= cfg.max_eval && abs_eval < 31_000 {
+        let r = (h & 0xFFFF) as f64 / 65_536.0;
+        if r > f64::from(cfg.decided_accept) {
+            return true;
+        }
+    }
+    // Piece-count acceptance spline (Stockfish defaults y at x=0,8,16,24,32).
+    let pc_accept = interp(
+        &[(0.0, -0.2), (8.0, 0.45), (16.0, 1.0), (24.0, 0.95), (32.0, 0.75)],
+        pieces as f64,
+    )
+    .clamp(0.0, 1.0);
+    if ((h >> 16) & 0xFFFF) as f64 / 65_536.0 > pc_accept {
+        return true;
+    }
+    // Soft early-ply acceptance ramp: 2.5% at ply 0 rising to 100% by ply 32.
+    if ply < 32 {
+        let ply_accept = interp(
+            &[(0.0, 0.025), (22.0, 0.05), (25.5, 0.2), (29.5, 0.8), (32.0, 1.0)],
+            ply as f64,
+        )
+        .clamp(0.0, 1.0);
+        if ((h >> 32) & 0xFFFF) as f64 / 65_536.0 > ply_accept {
+            return true;
+        }
+    }
+    if cfg.random_skip > 0.0 {
+        let r = ((h >> 48) & 0xFFFF) as f64 / 65_536.0;
+        if r < f64::from(cfg.random_skip) {
+            return true;
+        }
+    }
+    false
 }
 
 struct TrainArgs {
@@ -155,6 +262,9 @@ struct TrainArgs {
     min_pieces: u32,
     random_skip: f32,
     loss: (LossKind, f32, f32),
+    smart_skip: bool,
+    decided_accept: f32,
+    save_rate: Option<usize>,
     init_from: Option<String>,
     input_buckets: bool,
     output_buckets: usize,
@@ -183,6 +293,9 @@ impl Default for TrainArgs {
             min_pieces: 4,
             random_skip: 0.0,
             loss: (LossKind::Mse, 2.434f32, 0.2287f32),
+            smart_skip: false,
+            decided_accept: 0.3,
+            save_rate: None,
             init_from: None,
             input_buckets: false,
             output_buckets: 1,
@@ -238,6 +351,9 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             }
             "--loss-pow" => cfg.loss.1 = next().parse().unwrap_or(2.434),
             "--loss-asym" => cfg.loss.2 = next().parse().unwrap_or(0.2287),
+            "--smart-skip" => cfg.smart_skip = parse_bool(&next()),
+            "--decided-accept" => cfg.decided_accept = next().parse().unwrap_or(0.3),
+            "--save-rate" => cfg.save_rate = next().parse().ok(),
             "--init-from" => cfg.init_from = Some(next()),
             "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
@@ -316,7 +432,7 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} loss={:?} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
@@ -329,6 +445,7 @@ fn run_train(args: &[String]) {
         cfg.max_eval,
         cfg.min_pieces,
         cfg.random_skip,
+        cfg.smart_skip,
         cfg.loss.0,
         cfg.init_from.as_deref().unwrap_or("-")
     );
@@ -348,7 +465,7 @@ fn run_train(args: &[String]) {
             final_lr: cfg.lr * 0.03,
             final_superbatch: end_superbatch,
         },
-        save_rate: end_superbatch.max(1),
+        save_rate: cfg.save_rate.unwrap_or(end_superbatch).max(1),
     };
 
     let settings = LocalSettings {
@@ -358,21 +475,35 @@ fn run_train(args: &[String]) {
         batch_queue_size: 64,
     };
 
-    let mut filter = Filter::default();
-    filter.min_ply = cfg.min_ply;
-    // Self-play experiments (see docs/RESULTS.md) showed that training only on
-    // quiet, non-check positions is clearly better for pure eval distillation:
-    // including tactical/check positions cost 15-70 Elo, so the defaults keep
-    // them filtered out (overridable with --filter-check/--filter-tactical).
-    filter.filter_check = cfg.filter_check;
-    filter.filter_tactical = cfg.filter_tactical;
-    filter.max_eval = cfg.max_eval;
-    filter.min_pieces = cfg.min_pieces;
-    if cfg.random_skip > 0.0 {
-        filter.random_fen_skipping = true;
-        filter.random_fen_skip_probability = f64::from(cfg.random_skip);
-    }
-    let filter = ViriFilter::Builtin(filter);
+    let filter = if cfg.smart_skip {
+        let _ = SMART_SKIP_CFG.set(SmartSkipCfg {
+            min_ply: cfg.min_ply,
+            max_eval: cfg.max_eval,
+            min_pieces: cfg.min_pieces,
+            filter_check: cfg.filter_check,
+            filter_tactical: cfg.filter_tactical,
+            random_skip: cfg.random_skip,
+            decided_accept: cfg.decided_accept,
+            salt: 0x5EED_1234_ABCD_0001,
+        });
+        ViriFilter::Custom(smart_skip_filter)
+    } else {
+        let mut filter = Filter::default();
+        filter.min_ply = cfg.min_ply;
+        // Self-play experiments (see docs/RESULTS.md) showed that training only on
+        // quiet, non-check positions is clearly better for pure eval distillation:
+        // including tactical/check positions cost 15-70 Elo, so the defaults keep
+        // them filtered out (overridable with --filter-check/--filter-tactical).
+        filter.filter_check = cfg.filter_check;
+        filter.filter_tactical = cfg.filter_tactical;
+        filter.max_eval = cfg.max_eval;
+        filter.min_pieces = cfg.min_pieces;
+        if cfg.random_skip > 0.0 {
+            filter.random_fen_skipping = true;
+            filter.random_fen_skip_probability = f64::from(cfg.random_skip);
+        }
+        ViriFilter::Builtin(filter)
+    };
     let _ = SF_LOSS_PARAMS.set((cfg.loss.1, cfg.loss.2));
     let use_sf_loss = cfg.loss.0 == LossKind::Sf;
 
