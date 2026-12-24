@@ -41,6 +41,7 @@ struct Config {
     opening_margin: i32,
     opening_candidates: u32,
     opening_quick_nodes: u64,
+    mirror_augment: bool,
     quiet: bool,
 }
 
@@ -64,6 +65,7 @@ impl Default for Config {
             opening_margin: 50,
             opening_candidates: 4,
             opening_quick_nodes: 256,
+            mirror_augment: false,
             quiet: false,
         }
     }
@@ -91,6 +93,7 @@ fn usage() {
            --opening-margin CP            top-k window around the best static eval (default 50)\n\
            --opening-candidates N         maximum candidate moves in the window (default 4)\n\
            --opening-quick-nodes N        nodes per shortlisted move search (default 256)\n\
+           --mirror-augment        also write a horizontally mirrored copy of every game (doubles training data)\n\
            --quiet          suppress progress output\n\
            --help"
     );
@@ -135,6 +138,7 @@ fn parse_args() -> Config {
             "--opening-quick-nodes" => {
                 cfg.opening_quick_nodes = next().parse().unwrap_or(256).max(16)
             }
+            "--mirror-augment" => cfg.mirror_augment = true,
             "--quiet" => cfg.quiet = true,
             "--help" | "-h" => {
                 usage();
@@ -548,12 +552,126 @@ fn make_viri_game(board: &Board, moves: &[(VMove, i16)], outcome: GameOutcome) -
     game
 }
 
+/// Mirrors a FEN horizontally (files a<->h, castling K<->Q / k<->q, ep file flipped).
+fn mirror_fen(fen: &str) -> String {
+    let p: Vec<&str> = fen.split_whitespace().collect();
+    if p.is_empty() {
+        return fen.to_string();
+    }
+    let rows: Vec<String> = p[0]
+        .split('/')
+        .map(|row| {
+            let mut squares: Vec<char> = Vec::with_capacity(8);
+            for ch in row.chars() {
+                if let Some(d) = ch.to_digit(10) {
+                    for _ in 0..d {
+                        squares.push('.');
+                    }
+                } else {
+                    squares.push(ch);
+                }
+            }
+            squares.reverse();
+            let mut out = String::new();
+            let mut empty = 0usize;
+            for ch in squares {
+                if ch == '.' {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        out.push_str(&empty.to_string());
+                        empty = 0;
+                    }
+                    out.push(ch);
+                }
+            }
+            if empty > 0 {
+                out.push_str(&empty.to_string());
+            }
+            out
+        })
+        .collect();
+    let stm = p.get(1).copied().unwrap_or("w");
+    let orig = p.get(2).copied().unwrap_or("-");
+    let mut castle = String::new();
+    if orig.contains('Q') {
+        castle.push('K');
+    }
+    if orig.contains('K') {
+        castle.push('Q');
+    }
+    if orig.contains('q') {
+        castle.push('k');
+    }
+    if orig.contains('k') {
+        castle.push('q');
+    }
+    if castle.is_empty() {
+        castle.push('-');
+    }
+    let ep = match p.get(3).copied().unwrap_or("-") {
+        "-" => "-".to_string(),
+        sq => {
+            let b = sq.as_bytes();
+            let file = (b[0].saturating_sub(b'a')) as u8;
+            format!("{}{}", (b'a' + (7 - file)) as char, b[1] as char)
+        }
+    };
+    format!(
+        "{} {} {} {} {} {}",
+        rows.join("/"),
+        stm,
+        castle,
+        ep,
+        p.get(4).copied().unwrap_or("0"),
+        p.get(5).copied().unwrap_or("1")
+    )
+}
+
+/// Mirrors a viriformat move horizontally (file bits flipped; flags preserved).
+fn mirror_viri_move(mv: VMove) -> VMove {
+    let from = VSquare::new((mv.from().index() ^ 7) as u8).expect("valid mirrored from");
+    let to = VSquare::new((mv.to().index() ^ 7) as u8).expect("valid mirrored to");
+    if let Some(pt) = mv.promotion_type() {
+        VMove::new_with_promo(from, to, pt)
+    } else if mv.is_castle() {
+        VMove::new_with_flags(from, to, MoveFlags::Castle)
+    } else if mv.is_ep() {
+        VMove::new_with_flags(from, to, MoveFlags::EnPassant)
+    } else {
+        VMove::new(from, to)
+    }
+}
+
+/// Returns a horizontally mirrored copy of the game, or `None` if the game
+/// contains a castling move: mirrored castling rights are not legal standard
+/// chess (kings are not on the e-file), so such games cannot be mirrored.
+fn make_mirrored_game(
+    initial_board: &Board,
+    moves: &[(VMove, i16)],
+    outcome: GameOutcome,
+) -> Option<Game> {
+    if moves.iter().any(|(mv, _)| mv.is_castle()) {
+        return None;
+    }
+    let fen = board_to_fen(initial_board);
+    let mirrored_fen = mirror_fen(&fen);
+    let mirrored_board: Board = mirrored_fen
+        .parse()
+        .unwrap_or_else(|e| panic!("bad mirrored FEN '{mirrored_fen}': {e}"));
+    let mirrored_moves: Vec<(VMove, i16)> = moves
+        .iter()
+        .map(|&(mv, ev)| (mirror_viri_move(mv), ev))
+        .collect();
+    Some(make_viri_game(&mirrored_board, &mirrored_moves, outcome))
+}
+
 fn play_game(
     searcher: &mut Searcher,
     book: &Book,
     rng: &mut Rng,
     cfg: &Config,
-) -> (Game, Stats, HyperLogLog) {
+) -> (Game, Option<Game>, Stats, HyperLogLog) {
     // Pick a random opening-book position. Opening diversity comes from
     // randomized top-k moves during the first plies of each game (Stockfish
     // gensfen style) instead of uniformly random opening plies.
@@ -567,7 +685,7 @@ fn play_game(
     if board.status() != cozy_chess::GameStatus::Ongoing || is_insufficient_material(&board) {
         // Degenerate opening result: return an empty draw game (no moves).
         let game = make_viri_game(&board, &[], GameOutcome::Draw(DrawType::Adjudication));
-        return (game, Stats { games: 1, draws: 1, ..Default::default() }, hll);
+        return (game, None, Stats { games: 1, draws: 1, ..Default::default() }, hll);
     }
 
     let initial_board = board.clone();
@@ -714,7 +832,12 @@ fn play_game(
         _ => stats.draws = 1,
     }
     let game = make_viri_game(&initial_board, &moves, outcome);
-    (game, stats, hll)
+    let mirror = if cfg.mirror_augment {
+        make_mirrored_game(&initial_board, &moves, outcome)
+    } else {
+        None
+    };
+    (game, mirror, stats, hll)
 }
 
 fn shard_paths(cfg: &Config) -> Vec<String> {
@@ -791,11 +914,15 @@ fn main() {
                 if game_idx >= cfg_t.games {
                     break;
                 }
-                let (game, gstats, ghll) = play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
+                let (game, mirror, gstats, ghll) =
+                    play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
                 hll.merge(&ghll);
-                game
-                    .serialise_into(&mut writer)
+                game.serialise_into(&mut writer)
                     .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
+                if let Some(mg) = mirror {
+                    mg.serialise_into(&mut writer)
+                        .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
+                }
                 // Flush completed games so shards stay valid on interruption.
                 writer.flush().ok();
                 stats.games += gstats.games;
@@ -921,6 +1048,62 @@ mod tests {
             assert!(vb.legal_moves().contains(&mv), "move {mv:?} not legal");
             vb.make_move_simple(mv);
         }
+    }
+
+    #[test]
+    fn mirror_fen_and_game_roundtrip() {
+        assert_eq!(
+            mirror_fen("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1"),
+            "3k4/8/8/8/8/8/8/R2K3R w KQ - 0 1"
+        );
+        let ep_fen = "4k3/8/8/8/3pP3/8/8/4K3 b - d6 0 1";
+        assert_eq!(mirror_fen(ep_fen), "3k4/8/8/8/3Pp3/8/8/3K4 b - e6 0 1");
+        // Mirroring twice is the identity.
+        for fen in [
+            "4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1",
+            ep_fen,
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ] {
+            assert_eq!(mirror_fen(&mirror_fen(fen)), fen);
+        }
+        // Mirror a full game (without castling) and step through the moved list.
+        let mut board = Board::startpos();
+        let mut moves = Vec::new();
+        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3", "d7d6", "b1c3", "g8f6"] {
+            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
+            moves.push((to_viri_move(&board, mv), 25i16));
+            board.play_unchecked(mv);
+        }
+        let mirrored = make_mirrored_game(
+            &Board::startpos(),
+            &moves,
+            GameOutcome::Draw(DrawType::Adjudication),
+        )
+        .expect("non-castling game should be mirrorable");
+        let mut bytes = Vec::new();
+        mirrored.serialise_into(&mut bytes).unwrap();
+        let decoded = Game::deserialise_from(&mut std::io::Cursor::new(&bytes), Vec::new()).unwrap();
+        let (mut vb, _, _, _) = decoded.initial_position.unpack();
+        assert_eq!(vb.to_string(), mirror_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+        assert_eq!(decoded.len(), 10);
+        for mv in decoded.moves() {
+            assert!(vb.legal_moves().contains(&mv), "mirrored move {mv:?} not legal");
+            vb.make_move_simple(mv);
+        }
+        // Games containing castling are not mirrored.
+        let mut board = Board::startpos();
+        let mut castle_moves = Vec::new();
+        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1"] {
+            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
+            castle_moves.push((to_viri_move(&board, mv), 25i16));
+            board.play_unchecked(mv);
+        }
+        assert!(make_mirrored_game(
+            &Board::startpos(),
+            &castle_moves,
+            GameOutcome::Draw(DrawType::Adjudication)
+        )
+        .is_none());
     }
 
     #[test]

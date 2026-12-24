@@ -640,3 +640,23 @@ made games too short/decisive and was replaced.
   `logs/sprt-gen-56.pgn`: 6,000 games → 3,000 pairs, counts
   `[408, 564, 1058, 520, 450]`, Elo **+2.32 ± 7.63** (identical to fastchess),
   LLR −0.06.
+
+### Horizontal-mirroring data augmentation (datagen)
+
+- `datagen --mirror-augment` writes a horizontally mirrored copy of every game
+  that contains no castling move (files a↔h, castling K↔Q/k↔q, ep file flipped;
+  games with castling are skipped because mirrored castling from a non-e-file
+  king is not legal standard chess). `mirror_fen`/`mirror_viri_move`/
+  `make_mirrored_game` with a roundtrip legality test.
+- Because ~79% of self-play games contain castling, the augmentation adds
+  ~21% extra positions (12,000-game run: 1,188,801 originals → 6.0 MB shards
+  vs 5.0 MB plain, 418.5 s). Training on this augmented 12k-game set (128
+  hidden, `max_eval=1000`, 16 sb) beat the plain gen-56 12-shard candidate
+  (same recipe/seed) by **+24.58 ± 15.14 Elo** (1,600 games) — note the two
+  sets are different games, so part of this is game-sampling noise, but it is
+  consistent with the CPW mirroring benefit. Harness default:
+  `HARNESS_MIRROR=1`.
+- Bucket-net retry: the 10-king-bucket input net was re-tested with
+  `max_eval=1000` and remains strongly negative (−96.4 ± 15.8 Elo); it stays
+  parked as opt-in. Threat features and Syzygy tablebases remain future work
+  (not implemented).

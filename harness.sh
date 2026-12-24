@@ -50,6 +50,7 @@ OPENING_RANDOM_MOVES="${HARNESS_OPENING_RANDOM_MOVES:-8}"
 OPENING_RANDOM_MAX_PLY="${HARNESS_OPENING_RANDOM_MAX_PLY:-20}"
 OPENING_MARGIN="${HARNESS_OPENING_MARGIN:-50}"
 OPENING_CANDIDATES="${HARNESS_OPENING_CANDIDATES:-4}"
+MIRROR="${HARNESS_MIRROR:-1}"
 # With 12 datagen threads, each 12,000-game generation writes 12 shards
 # (~1.3M positions); 192 shards keeps roughly sixteen generations (~87 MB,
 # well under the 512 MB byte cap) in the rolling replay window.
@@ -139,6 +140,10 @@ eval_args=()
 if [ -f "$INCUMBENT" ]; then
   eval_args=(--eval "$INCUMBENT")
 fi
+mirror_args=()
+if [ "$MIRROR" = "1" ]; then
+  mirror_args=(--mirror-augment)
+fi
 SHARD_PREFIX="$REPLAY_DIR/gen-${GEN}-seed${SEED}"
 rm -f "${SHARD_PREFIX}.vf" "${SHARD_PREFIX}"-t*.vf
 log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES threads=$DATAGEN_THREADS eval=$([ -f "$INCUMBENT" ] && echo "$INCUMBENT" || echo pst)"
@@ -155,6 +160,7 @@ log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES threads=$DATAGEN_THREADS
   --opening-random-max-ply "$OPENING_RANDOM_MAX_PLY" \
   --opening-margin "$OPENING_MARGIN" \
   --opening-candidates "$OPENING_CANDIDATES" \
+  "${mirror_args[@]}" \
   "${eval_args[@]}" >>"$GEN_LOG" 2>&1
 
 # ---- 2. Rolling replay window ---------------------------------------------
