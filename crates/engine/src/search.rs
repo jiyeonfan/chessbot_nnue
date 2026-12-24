@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cozy_chess::{Board, Color, File, Move, Piece, Square};
 
 use crate::eval::{self, MATERIAL};
-use crate::nnue::{Accumulator, Network};
+use crate::nnue::{Accumulator, Network, HIDDEN_SIZE};
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
 };
@@ -548,6 +548,10 @@ impl Searcher {
     }
 
     /// Applies feature changes for `mv` to the accumulators at `ply + 1`.
+    ///
+    /// The changed features are fused into a single copy-and-update pass per
+    /// perspective instead of one read-modify-write pass per feature, which
+    /// roughly halves accumulator traffic in the search hot path.
     #[inline]
     fn update_accumulators(
         net: Option<&Network>,
@@ -557,18 +561,12 @@ impl Searcher {
         mv: Move,
     ) {
         let Some(net) = net else { return };
-        *acc_next = *prev;
 
-        let mut edit = |color: Color, piece: Piece, sq: Square, add: bool| {
-            for p in [Color::White, Color::Black] {
-                let idx = Network::feature_index(p, color == p, piece, sq);
-                if add {
-                    acc_next[p as usize].add_feature(idx, net);
-                } else {
-                    acc_next[p as usize].remove_feature(idx, net);
-                }
-            }
-        };
+        // At most two removals (capture/castle) and two additions (castle).
+        let mut rem = [(Color::White, Piece::Pawn, Square::A1); 2];
+        let mut add = [(Color::White, Piece::Pawn, Square::A1); 2];
+        let mut nr = 0usize;
+        let mut na = 0usize;
 
         let us = parent.side_to_move();
         let them = !us;
@@ -582,21 +580,107 @@ impl Searcher {
                 (File::C, File::D)
             };
             let rank = mv.from.rank();
-            edit(us, Piece::King, mv.from, false);
-            edit(us, Piece::King, Square::new(king_file, rank), true);
-            edit(us, Piece::Rook, mv.to, false);
-            edit(us, Piece::Rook, Square::new(rook_file, rank), true);
+            rem[nr] = (us, Piece::King, mv.from);
+            nr += 1;
+            add[na] = (us, Piece::King, Square::new(king_file, rank));
+            na += 1;
+            rem[nr] = (us, Piece::Rook, mv.to);
+            nr += 1;
+            add[na] = (us, Piece::Rook, Square::new(rook_file, rank));
+            na += 1;
         } else {
             if let Some(victim) = parent.piece_on(mv.to) {
-                edit(them, victim, mv.to, false);
+                rem[nr] = (them, victim, mv.to);
+                nr += 1;
             } else if moved == Piece::Pawn && mv.from.file() != mv.to.file() {
                 // En passant capture.
                 let captured_sq = Square::new(mv.to.file(), mv.from.rank());
-                edit(them, Piece::Pawn, captured_sq, false);
+                rem[nr] = (them, Piece::Pawn, captured_sq);
+                nr += 1;
             }
             let placed = mv.promotion.unwrap_or(moved);
-            edit(us, moved, mv.from, false);
-            edit(us, placed, mv.to, true);
+            rem[nr] = (us, moved, mv.from);
+            nr += 1;
+            add[na] = (us, placed, mv.to);
+            na += 1;
+        }
+
+        let weights = net.feature_weights();
+        for perspective in [Color::White, Color::Black] {
+            let p = perspective as usize;
+            let r0 = Network::feature_index(
+                perspective,
+                rem[0].0 == perspective,
+                rem[0].1,
+                rem[0].2,
+            );
+            let a0 = Network::feature_index(
+                perspective,
+                add[0].0 == perspective,
+                add[0].1,
+                add[0].2,
+            );
+            let r1 = if nr > 1 {
+                Network::feature_index(
+                    perspective,
+                    rem[1].0 == perspective,
+                    rem[1].1,
+                    rem[1].2,
+                )
+            } else {
+                0
+            };
+            let a1 = if na > 1 {
+                Network::feature_index(
+                    perspective,
+                    add[1].0 == perspective,
+                    add[1].1,
+                    add[1].2,
+                )
+            } else {
+                0
+            };
+            let src = &prev[p].vals;
+            let dst = &mut acc_next[p].vals;
+            let wr0 = &weights[r0].vals;
+            let wa0 = &weights[a0].vals;
+            match (nr, na) {
+                (1, 1) => {
+                    for i in 0..HIDDEN_SIZE {
+                        dst[i] = src[i].wrapping_sub(wr0[i]).wrapping_add(wa0[i]);
+                    }
+                }
+                (2, 1) => {
+                    let wr1 = &weights[r1].vals;
+                    for i in 0..HIDDEN_SIZE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_sub(wr1[i])
+                            .wrapping_add(wa0[i]);
+                    }
+                }
+                (1, 2) => {
+                    let wa1 = &weights[a1].vals;
+                    for i in 0..HIDDEN_SIZE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_add(wa0[i])
+                            .wrapping_add(wa1[i]);
+                    }
+                }
+                (2, 2) => {
+                    let wr1 = &weights[r1].vals;
+                    let wa1 = &weights[a1].vals;
+                    for i in 0..HIDDEN_SIZE {
+                        dst[i] = src[i]
+                            .wrapping_sub(wr0[i])
+                            .wrapping_sub(wr1[i])
+                            .wrapping_add(wa0[i])
+                            .wrapping_add(wa1[i]);
+                    }
+                }
+                _ => unreachable!("unexpected feature change count"),
+            }
         }
     }
 
