@@ -36,6 +36,11 @@ pub const DIMENSIONS: usize = 59_808;
 pub const OFFSET: usize = PIECE_INPUTS;
 /// Total inputs of a threat-augmented network.
 pub const TOTAL_INPUTS: usize = PIECE_INPUTS + DIMENSIONS;
+/// Compact threat block: attacked piece type (6) x square (64) x color (2)
+/// x attacker type (P,N,B,R,Q = 5).
+pub const COMPACT_DIMENSIONS: usize = 3_840;
+/// Total inputs of a compact-threat network.
+pub const COMPACT_TOTAL_INPUTS: usize = PIECE_INPUTS + COMPACT_DIMENSIONS;
 /// Upper bound on simultaneously active threat features per perspective.
 pub const MAX_ACTIVE: usize = 384;
 
@@ -161,6 +166,37 @@ pub fn index_for_perspective(rel: u32, perspective: Color, king_sq: Square) -> u
     index_normalized(attacker, attacked, from, to, king)
 }
 
+/// Compact threat feature index: `((attacked_type * 64 + oriented_to) * 2 +
+/// attacked_color) * 5 + attacker_type`, where `attacker_type` is 0..4 for
+/// pawn/knight/bishop/rook/queen (king attackers are never generated) and
+/// `attacked_color` is 0 for the perspective's own pieces and 1 for opponents.
+/// Returns `COMPACT_DIMENSIONS` for an invalid (king) attacker.
+#[inline]
+pub fn index_compact_normalized(attacker: u8, attacked: u8, _from: u8, to: u8, king: u8) -> usize {
+    let orient = if (king & 7) < 4 { 7u8 } else { 0 };
+    let to_o = (to ^ orient) as usize;
+    let at = (attacker & 7) as usize;
+    if at >= 5 {
+        return COMPACT_DIMENSIONS;
+    }
+    let dt = (attacked & 7) as usize;
+    let color = ((attacked >> 3) & 1) as usize;
+    ((dt * 64 + to_o) * 2 + color) * 5 + at
+}
+
+/// Compact threat index of a physical relation for `perspective`.
+#[inline]
+pub fn index_compact_for_perspective(rel: u32, perspective: Color, king_sq: Square) -> usize {
+    let flip: u8 = if perspective == Color::Black { 56 } else { 0 };
+    let swap: u8 = if perspective == Color::Black { 8 } else { 0 };
+    let from = ((rel & 63) as u8) ^ flip;
+    let to = (((rel >> 6) & 63) as u8) ^ flip;
+    let attacker = (((rel >> 12) & 15) as u8) ^ swap;
+    let attacked = (((rel >> 16) & 15) as u8) ^ swap;
+    let king = (king_sq as u8) ^ flip;
+    index_compact_normalized(attacker, attacked, from, to, king)
+}
+
 /// Piece occupancy of a position as raw bitboards: `pieces[color][type]`,
 /// where color 0 is White (or the side to move in stm-normalized boards) and
 /// color 1 is Black (or the opponent).
@@ -280,6 +316,21 @@ pub fn relations(board: &Board) -> Vec<u32> {
     buf[..n].to_vec()
 }
 
+/// Appends the active compact threat feature indices (without the 768 offset)
+/// for `perspective` to `out`.
+pub fn perspective_indices_compact(board: &Board, perspective: Color, out: &mut Vec<usize>) {
+    let view = BoardView::from_board(board);
+    let mut rels = [0u32; MAX_ACTIVE];
+    let n = relations_into(&view, &mut rels);
+    let king = board.king(perspective);
+    for &rel in &rels[..n] {
+        let idx = index_compact_for_perspective(rel, perspective, king);
+        if idx < COMPACT_DIMENSIONS {
+            out.push(idx);
+        }
+    }
+}
+
 /// Appends the active threat feature indices (without the 768 offset) for
 /// `perspective` to `out`.
 pub fn perspective_indices(board: &Board, perspective: Color, out: &mut Vec<usize>) {
@@ -343,6 +394,26 @@ mod tests {
         assert!((luts.lut1[1][4][0] as usize) < DIMENSIONS); // our knight -> their queen
         assert_eq!(luts.lut1[4][5][0] as usize, DIMENSIONS); // queen -> king excluded
         assert!((luts.lut1[1][1][0] as usize) < DIMENSIONS); // same-type kept both ways
+    }
+
+    #[test]
+    fn compact_indices_are_in_range_and_paired() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+        for fen in fens {
+            let board: Board = fen.parse().unwrap();
+            let mut w = Vec::new();
+            let mut b = Vec::new();
+            perspective_indices_compact(&board, Color::White, &mut w);
+            perspective_indices_compact(&board, Color::Black, &mut b);
+            assert_eq!(w.len(), b.len(), "compact counts differ for {fen}");
+            assert!(w.iter().all(|&i| i < COMPACT_DIMENSIONS));
+            assert!(b.iter().all(|&i| i < COMPACT_DIMENSIONS));
+        }
+        assert_eq!(COMPACT_TOTAL_INPUTS, 768 + 3840);
     }
 
     #[test]

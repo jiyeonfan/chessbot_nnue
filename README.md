@@ -159,19 +159,58 @@ Key harness defaults (all overridable via environment variables):
 
 | Stage | Default | Environment override |
 |---|---|---|
-| Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB, search-verified top-k random openings (8 moves, 20-ply window, 50 cp, 4 candidates) | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH`, `HARNESS_WIN_STREAK`, `HARNESS_OPENING_RANDOM_MOVES`, `HARNESS_OPENING_RANDOM_MAX_PLY`, `HARNESS_OPENING_MARGIN`, `HARNESS_OPENING_CANDIDATES`, `HARNESS_MIRROR` |
-| Replay window | 192 shards / 512 MB (~18.4M positions) | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
-| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, hidden 256, lr 1e-3, wdl 0, min ply 16, quiet filter on, max eval 1000, plain output, SWA of last 2 checkpoints (saved every 4 superbatches) | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_HIDDEN`, `HARNESS_QAT`, `HARNESS_THREATS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY`, `HARNESS_FILTER_CHECK`, `HARNESS_FILTER_TACTICAL`, `HARNESS_MAX_EVAL`, `HARNESS_MIN_PIECES`, `HARNESS_TRAIN_RANDOM_SKIP`, `HARNESS_LOSS`, `HARNESS_LOSS_POW`, `HARNESS_LOSS_ASYM`, `HARNESS_SWA`, `HARNESS_SWA_LAST`, `HARNESS_INPUT_BUCKETS`, `HARNESS_OUTPUT_BUCKETS`, `HARNESS_INIT_FROM` |
+| Datagen | 24,000 games, 12 threads, 6,500 deep nodes with tiered search (1,500 cheap nodes for labels the filter discards, score-stop at max_eval), hash 16 MB, UHO Lichess 4852 opening book, search-verified top-k random openings (8 moves, 20-ply window, 50 cp, 4 candidates), suffix mirroring, store-trainable-only runs, 4-ply Syzygy-labeled TB samples | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_CHEAP_NODES`, `HARNESS_TIERED`, `HARNESS_STORE_TRAINABLE`, `HARNESS_TB_SAMPLES`, `HARNESS_TB_LABEL_CP`, `HARNESS_DATAGEN_BOOK`, `HARNESS_DATAGEN_HASH`, `HARNESS_WIN_STREAK`, `HARNESS_OPENING_RANDOM_MOVES`, `HARNESS_OPENING_RANDOM_MAX_PLY`, `HARNESS_OPENING_MARGIN`, `HARNESS_OPENING_CANDIDATES`, `HARNESS_MIRROR` |
+| Replay window | 576 shards / 1,024 MB (~65M trainable positions once full) | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
+| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, hidden 256, lr 1e-3, wdl 0, min ply 16, quiet filter on, max eval 1000, plain output, SWA of last 2 checkpoints (saved every 4 superbatches), warm start `auto` from `checkpoints/incumbent` when its net size matches | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_HIDDEN`, `HARNESS_QAT`, `HARNESS_THREATS`, `HARNESS_COMPACT_THREATS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY`, `HARNESS_FILTER_CHECK`, `HARNESS_FILTER_TACTICAL`, `HARNESS_MAX_EVAL`, `HARNESS_MIN_PIECES`, `HARNESS_TRAIN_RANDOM_SKIP`, `HARNESS_AUX_FRAC`, `HARNESS_WEIGHT_CONTESTED`, `HARNESS_WEIGHT_SIGMA`, `HARNESS_LOSS`, `HARNESS_LOSS_POW`, `HARNESS_LOSS_ASYM`, `HARNESS_SWA`, `HARNESS_SWA_LAST`, `HARNESS_INPUT_BUCKETS`, `HARNESS_OUTPUT_BUCKETS`, `HARNESS_INIT_FROM` |
 | SPRT | 3,000 rounds (6,000 games max, ~±8 Elo), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
-| Syzygy | 3-4-5 piece tables in `third_party/syzygy/`; auto-enabled when present (`SYZYGY_PATH` exported to engines and datagen) | `SYZYGY_PATH`, `SYZYGY_DIR` (downloader) |
+| Syzygy | 3-4-5 piece tables in `third_party/syzygy/`; auto-enabled when present (`SYZYGY_PATH` exported to engines and datagen); DTZ-aware tablebase scoring (`SyzygyDtz` UCI option, default on) | `SYZYGY_PATH`, `SYZYGY_DIR` (downloader) |
+| Policy | Optional learned move-ordering policy (`nets/policy.bin`, trained by `policy_trainer`); exported as `POLICY_FILE` when `HARNESS_POLICY=1` | `HARNESS_POLICY`, `POLICY_FILE` |
 
 Every generation logs to `logs/gen-<N>.log` and `logs/sprt-gen-<N>.log`
 (PGN alongside). The harness logs `replay-window` and `scale:` lines with
-estimated positions and positions per hidden neuron; hidden-layer scaling
-(`128 -> 256 -> 512`) is gated on ~1M positions per neuron (~128M positions
-for `H=128`) and is intentionally still deferred.
+estimated positions and positions per hidden neuron using the configured
+hidden width (`H=256` needs 256M positions for 1M positions/neuron).
+
+### Datagen efficiency, relabeling, and auxiliary tools
+
+- **Tiered search** (`datagen --tiered --cheap-nodes N`, harness
+  `HARNESS_TIERED=1`): positions whose labels the training filter discards
+  (ply < min-ply, in check, low material) get a cheap search; quiet trainable
+  positions get the deep `--nodes` budget with a soft `score_stop` once
+  `|score| >= --max-eval`. Measured filter pass rate on the old window:
+  56.6% (rejected: 20.4% |eval|>=1000, 16.7% tactical, 4.9% check).
+- **Filter-aware storage** (`--store-trainable`): only positions passing the
+  training filter are written, split into contiguous runs so each game's
+  initial position preserves ply/fullmove; the same replay bytes hold ~1.8x
+  more trainable positions, and the harness window is 576 shards / 1 GB.
+- **Suffix mirroring**: horizontal mirroring now starts at the first position
+  where neither side has castling rights (standard castling needs the king on
+  the e-file), so most games contribute mirrored suffixes, not just the ~21%
+  without castling moves.
+- **UHO opening book**: `data/UHO_Lichess_4852_v1.epd` (extract from the zip)
+  is used for datagen when present (`HARNESS_DATAGEN_BOOK`), while SPRT keeps
+  `data/book.epd`.
+- **TB samples** (`--tb-samples N`): at game end in <=5-piece range, append an
+  N-ply random-move sample game with exact Syzygy WDL labels (+/-`--tb-label-cp`,
+  default 900, draws 0; no search cost).
+- **Relabel mode** (`datagen --relabel-in DIR --out DIR --nodes N
+  [--relabel-contested CP]`): deep-search trainable positions from existing
+  shards and write updated evals (parallel over files/threads, TT reuse).
+- **Two-pass relabeling** is the cheap-play + deep-relabel alternative to
+  tiered search: generate cheaply, then relabel the filtered subset.
+- **Search tuning knobs**: `SEARCH_RFP_MARGIN`, `SEARCH_RFP_DEPTH`,
+  `SEARCH_FUT_MARGIN`, `SEARCH_FUT_BASE`, `SEARCH_FUT_DEPTH`,
+  `SEARCH_NMP_BASE`, `SEARCH_NMP_DIV`, `SEARCH_NMP_MIN_DEPTH`,
+  `SEARCH_LMR_A`, `SEARCH_LMR_B`, `SEARCH_LMP1/2/3`, `SEARCH_ASP_DELTA`,
+  `SEARCH_DELTA_MARGIN` override search parameters via the environment.
+- **Policy trainer** (`trainer/src/bin/policy_trainer.rs`): trains the linear
+  move-ordering policy `nets/policy.bin` from recorded best moves; the engine
+  loads it via `PolicyFile`/`POLICY_FILE` and adds its bonus to quiet moves.
+- **H=512** plain nets (`--hidden 512`, 789,568-byte export) and compact
+  threat inputs (`--compact-threats true`, 768 + 3,840 inputs, 1,180,480-byte
+  export) are implemented and parity-tested.
 
 Quick isolated smoke test (uses throwaway dirs, overrides sizes via
 `scripts/harness_smoke.sh`):

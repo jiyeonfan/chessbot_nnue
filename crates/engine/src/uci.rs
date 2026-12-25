@@ -15,6 +15,7 @@ use cozy_chess::util::{display_uci_move, parse_uci_move};
 use cozy_chess::Board;
 
 use crate::nnue::Network;
+use crate::policy::Policy;
 use crate::syzygy::Syzygy;
 use crate::search::{Searcher, SearchLimits};
 
@@ -38,13 +39,26 @@ pub struct UciEngine {
     threads: usize,
     network: Option<Arc<Network>>,
     syzygy: Option<Arc<Syzygy>>,
+    syzygy_dtz: bool,
+    policy: Option<Arc<Policy>>,
     move_overhead_ms: u64,
 }
 
 impl UciEngine {
     pub fn new() -> Self {
         let hash_mb = 64;
-        let searcher = Searcher::new(hash_mb);
+        let mut searcher = Searcher::new(hash_mb);
+        let policy = std::env::var("POLICY_FILE")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| match Policy::load(&p) {
+                Ok(pol) => Some(pol),
+                Err(e) => {
+                    eprintln!("PolicyFile env ignored: {e}");
+                    None
+                }
+            });
+        searcher.set_policy(policy.clone());
         let stop = searcher.stop_token();
         let syzygy = std::env::var("SYZYGY_PATH")
             .ok()
@@ -66,6 +80,8 @@ impl UciEngine {
             threads: 1,
             network: None,
             syzygy,
+            syzygy_dtz: true,
+            policy,
             move_overhead_ms: 10,
         }
     }
@@ -154,6 +170,8 @@ impl UciEngine {
         emit("option name Threads type spin default 1 min 1 max 64");
         emit("option name EvalFile type string default");
         emit("option name SyzygyPath type string default");
+        emit("option name SyzygyDtz type check default true");
+        emit("option name PolicyFile type string default");
         emit("option name Move Overhead type spin default 10 min 0 max 5000");
         emit("uciok");
     }
@@ -232,6 +250,30 @@ impl UciEngine {
                 self.syzygy = syzygy;
                 if let Some(s) = self.searcher.as_mut() {
                     s.set_syzygy(self.syzygy.clone());
+                }
+            }
+            "syzygydtz" => {
+                let on = value == "true" || value == "1";
+                self.syzygy_dtz = on;
+                if let Some(s) = self.searcher.as_mut() {
+                    s.use_dtz = on;
+                }
+            }
+            "policyfile" => {
+                let policy = if value.is_empty() || value == "<empty>" {
+                    None
+                } else {
+                    match Policy::load(&value) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            emit(&format!("info string PolicyFile error: {e}"));
+                            None
+                        }
+                    }
+                };
+                self.policy = policy;
+                if let Some(s) = self.searcher.as_mut() {
+                    s.set_policy(self.policy.clone());
                 }
             }
             "move overhead" => {
@@ -376,6 +418,8 @@ impl UciEngine {
         });
         searcher.set_network(self.network.clone());
         searcher.set_syzygy(self.syzygy.clone());
+        searcher.set_policy(self.policy.clone());
+        searcher.use_dtz = self.syzygy_dtz;
         searcher.print_info = true;
         searcher.reset_stop();
 
@@ -445,6 +489,14 @@ pub fn run_bench(args: &[String]) {
         "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
     ];
     let mut searcher = Searcher::new(hash_mb);
+    if let Ok(path) = std::env::var("POLICY_FILE") {
+        if !path.is_empty() {
+            match Policy::load(&path) {
+                Ok(p) => searcher.set_policy(Some(p)),
+                Err(e) => eprintln!("PolicyFile error: {e}"),
+            }
+        }
+    }
     if let Ok(path) = std::env::var("SYZYGY_PATH") {
         if !path.is_empty() {
             match Syzygy::load(&path) {

@@ -211,6 +211,15 @@ pub struct NetworkThreatsLarge {
     pub output_bias: i16,
 }
 
+/// Compact-threat plain network `((768 + 3840) -> 128) x 2 -> 1`.
+#[repr(C, align(64))]
+pub struct NetworkCompactThreats {
+    pub feature_weights: [Accumulator; threats::COMPACT_TOTAL_INPUTS],
+    pub feature_bias: Accumulator,
+    pub output_weights: [i16; 2 * HIDDEN_SIZE],
+    pub output_bias: i16,
+}
+
 /// 512-wide plain network `(768 -> 512) x 2 -> 1`.
 #[repr(C, align(64))]
 pub struct NetworkPlainHuge {
@@ -234,6 +243,8 @@ pub enum Network {
     Threats(Box<NetworkThreats>),
     /// Boxed threat-augmented 256-wide plain network (~31 MB struct).
     ThreatsLarge(Box<NetworkThreatsLarge>),
+    /// Boxed compact-threat plain network (~1.18 MB struct).
+    CompactThreats(Box<NetworkCompactThreats>),
 }
 
 /// Exactly matches the size of bullet's 64-byte padded plain `quantised.bin`.
@@ -250,6 +261,8 @@ pub const NETWORK_SIZE_HUGE: usize = std::mem::size_of::<NetworkPlainHuge>();
 pub const NETWORK_SIZE_THREATS: usize = std::mem::size_of::<NetworkThreats>();
 /// Size of the padded 256-wide threat-augmented `quantised.bin`.
 pub const NETWORK_SIZE_THREATS_LARGE: usize = std::mem::size_of::<NetworkThreatsLarge>();
+/// Size of the padded compact-threat `quantised.bin`.
+pub const NETWORK_SIZE_COMPACT_THREATS: usize = std::mem::size_of::<NetworkCompactThreats>();
 
 const _: () = assert!(NETWORK_SIZE == 197_440);
 const _: () = assert!(NETWORK_SIZE_BUCKETED == 201_024);
@@ -258,6 +271,7 @@ const _: () = assert!(NETWORK_SIZE_LARGE == 394_816);
 const _: () = assert!(NETWORK_SIZE_HUGE == 789_568);
 const _: () = assert!(NETWORK_SIZE_THREATS == 15_508_288);
 const _: () = assert!(NETWORK_SIZE_THREATS_LARGE == 31_016_512);
+const _: () = assert!(NETWORK_SIZE_COMPACT_THREATS == 1_180_480);
 
 fn load_struct<T>(bytes: &[u8], label: &str) -> Result<T, String> {
     let layout = Layout::new::<T>();
@@ -322,7 +336,12 @@ impl Network {
         } else if bytes.len() >= NETWORK_SIZE_THREATS {
             load_struct_boxed::<NetworkThreats>(bytes, "EvalFile (threats)")
                 .map(Network::Threats)
-        } else if bytes.len() >= NETWORK_SIZE_HUGE && bytes.len() < NETWORK_SIZE_INPUT_BUCKETED {
+        } else if bytes.len() >= NETWORK_SIZE_COMPACT_THREATS
+            && bytes.len() < NETWORK_SIZE_INPUT_BUCKETED
+        {
+            load_struct_boxed::<NetworkCompactThreats>(bytes, "EvalFile (compact threats)")
+                .map(Network::CompactThreats)
+        } else if bytes.len() >= NETWORK_SIZE_HUGE && bytes.len() < NETWORK_SIZE_COMPACT_THREATS {
             load_struct_boxed::<NetworkPlainHuge>(bytes, "EvalFile (plain 512)")
                 .map(Network::PlainHuge)
         } else if bytes.len() >= NETWORK_SIZE_LARGE && bytes.len() < NETWORK_SIZE_HUGE {
@@ -352,7 +371,8 @@ impl Network {
             | Network::PlainLarge(_)
             | Network::PlainHuge(_)
             | Network::Threats(_)
-            | Network::ThreatsLarge(_) => 1,
+            | Network::ThreatsLarge(_)
+            | Network::CompactThreats(_) => 1,
             Network::Bucketed(_) | Network::InputBucketed(_) => OUTPUT_BUCKETS,
         }
     }
@@ -385,10 +405,19 @@ impl Network {
         matches!(self, Network::InputBucketed(_))
     }
 
-    /// True for threat-augmented inputs (`768 + 59,808` features).
+    /// True for threat-augmented inputs (`768 + 59,808` or `768 + 3,840`).
     #[inline]
     pub fn has_threats(&self) -> bool {
-        matches!(self, Network::Threats(_) | Network::ThreatsLarge(_))
+        matches!(
+            self,
+            Network::Threats(_) | Network::ThreatsLarge(_) | Network::CompactThreats(_)
+        )
+    }
+
+    /// True for the compact (3,840-input) threat block.
+    #[inline]
+    pub fn compact_threats(&self) -> bool {
+        matches!(self, Network::CompactThreats(_))
     }
 
     #[inline]
@@ -398,6 +427,7 @@ impl Network {
             Network::Bucketed(n) => &n.feature_weights,
             Network::InputBucketed(n) => &n.feature_weights,
             Network::Threats(n) => &n.feature_weights,
+            Network::CompactThreats(n) => &n.feature_weights,
             Network::PlainLarge(_) | Network::PlainHuge(_) | Network::ThreatsLarge(_) => &[],
         }
     }
@@ -428,6 +458,7 @@ impl Network {
             Network::Bucketed(n) => &n.feature_bias,
             Network::InputBucketed(n) => &n.feature_bias,
             Network::Threats(n) => &n.feature_bias,
+            Network::CompactThreats(n) => &n.feature_bias,
             Network::PlainLarge(_) | Network::PlainHuge(_) | Network::ThreatsLarge(_) => {
                 panic!("large network has no 128-wide accumulator")
             }
@@ -693,9 +724,15 @@ impl Network {
         }
         if self.has_threats() {
             let king = board.king(perspective);
+            let compact = self.compact_threats();
+            let dim = if compact { threats::COMPACT_DIMENSIONS } else { threats::DIMENSIONS };
             for &rel in rels {
-                let idx = threats::index_for_perspective(rel, perspective, king);
-                if idx < threats::DIMENSIONS {
+                let idx = if compact {
+                    threats::index_compact_for_perspective(rel, perspective, king)
+                } else {
+                    threats::index_for_perspective(rel, perspective, king)
+                };
+                if idx < dim {
                     acc.add_feature(threats::OFFSET + idx, self);
                 }
             }
@@ -741,6 +778,7 @@ impl Network {
             Network::PlainHuge(n) => (&n.output_weights, n.output_bias),
             Network::Threats(n) => (&n.output_weights, n.output_bias),
             Network::ThreatsLarge(n) => (&n.output_weights, n.output_bias),
+            Network::CompactThreats(n) => (&n.output_weights, n.output_bias),
         }
     }
 
@@ -760,6 +798,7 @@ impl Network {
                 Network::PlainHuge(n) => &n.output_weights,
                 Network::Threats(n) => &n.output_weights,
                 Network::ThreatsLarge(n) => &n.output_weights,
+                Network::CompactThreats(n) => &n.output_weights,
             };
             weights.iter().all(|&w| (-128..=128).contains(&w))
         }
@@ -1070,6 +1109,13 @@ pub(crate) mod tests {
         Network::from_bytes(&buf).unwrap()
     }
 
+    /// Deterministic synthetic compact-threat network.
+    pub(crate) fn synthetic_compact_threats_network(seed: i64) -> Network {
+        let mut buf = vec![0u8; NETWORK_SIZE_COMPACT_THREATS];
+        fill_synthetic_plain(&mut buf, threats::COMPACT_TOTAL_INPUTS, HIDDEN_SIZE, seed);
+        Network::from_bytes(&buf).unwrap()
+    }
+
     /// Deterministic synthetic 128-wide threat-augmented network.
     pub(crate) fn synthetic_threats_network(seed: i64) -> Network {
         let mut buf = vec![0u8; NETWORK_SIZE_THREATS];
@@ -1106,6 +1152,16 @@ pub(crate) mod tests {
         assert_eq!(synthetic_network_huge(1).hidden_size(), HIDDEN_SIZE_HUGE);
         assert!(synthetic_network_huge(1).is_huge());
         assert_eq!(synthetic_network_huge(1).output_buckets(), 1);
+        assert_eq!(
+            NETWORK_SIZE_COMPACT_THREATS,
+            threats::COMPACT_TOTAL_INPUTS * 128 * 2 + 128 * 2 + 256 * 2 + 2 + 62
+        );
+        {
+            let cn = synthetic_compact_threats_network(1);
+            assert!(cn.has_threats());
+            assert!(cn.compact_threats());
+            assert_eq!(cn.feature_weights().len(), threats::COMPACT_TOTAL_INPUTS);
+        }
         assert_eq!(
             NETWORK_SIZE_THREATS,
             threats::TOTAL_INPUTS * 128 * 2 + 128 * 2 + 256 * 2 + 2 + 62
@@ -1195,6 +1251,7 @@ pub(crate) mod tests {
             Network::PlainHuge(n) => &mut n.output_weights,
             Network::Threats(n) => &mut n.output_weights,
             Network::ThreatsLarge(n) => &mut n.output_weights,
+            Network::CompactThreats(n) => &mut n.output_weights,
         };
         for (i, w) in all_weights.iter_mut().enumerate() {
             *w = if i % 2 == 0 { 128 } else { -128 };
@@ -1216,6 +1273,11 @@ pub(crate) mod tests {
         }
         {
             let net = synthetic_threats_network(13);
+            assert!(net.can_fast_eval());
+            assert_fast_eval_parity(&net);
+        }
+        {
+            let net = synthetic_compact_threats_network(23);
             assert!(net.can_fast_eval());
             assert_fast_eval_parity(&net);
         }

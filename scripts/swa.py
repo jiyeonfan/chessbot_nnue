@@ -15,6 +15,7 @@ QA, QB = 255, 64
 
 INPUTS_PLAIN = 768
 INPUTS_THREATS = 768 + 59808
+INPUTS_COMPACT_THREATS = 768 + 3840
 
 
 def layout(hidden, inputs=INPUTS_PLAIN):
@@ -29,7 +30,7 @@ def detect(raw_size_bytes):
     if raw_size_bytes % 4:
         sys.exit(f"raw.bin size {raw_size_bytes} is not a multiple of 4")
     n = raw_size_bytes // 4
-    for inputs in (INPUTS_PLAIN, INPUTS_THREATS):
+    for inputs in (INPUTS_PLAIN, INPUTS_THREATS, INPUTS_COMPACT_THREATS):
         for hidden in (128, 256, 512):
             if n == layout(hidden, inputs)[4]:
                 return hidden, inputs

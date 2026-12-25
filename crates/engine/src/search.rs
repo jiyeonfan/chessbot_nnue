@@ -15,11 +15,12 @@ use cozy_chess::{
 };
 
 use crate::eval::{self, MATERIAL};
+use crate::policy::Policy;
 use crate::nnue::{
     Accumulator, AccumulatorHuge, AccumulatorLarge, Network, HIDDEN_SIZE, HIDDEN_SIZE_HUGE,
     HIDDEN_SIZE_LARGE,
 };
-use crate::syzygy::Syzygy;
+use crate::syzygy::{Syzygy, TB_WIN};
 use crate::threats;
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
@@ -98,6 +99,11 @@ pub struct Searcher {
     pub tt: TranspositionTable,
     pub net: Option<Arc<Network>>,
     pub syzygy: Option<Arc<Syzygy>>,
+    /// Optional learned move-ordering policy (linear model over quiet moves).
+    pub policy: Option<Arc<Policy>>,
+    /// Use DTZ-aware tablebase scores (prefer faster zeroing, 50-move aware);
+    /// when false, fall back to the older WDL-only `TB_WIN - ply` scoring.
+    pub use_dtz: bool,
     fast_eval: bool,
     pub print_info: bool,
     /// Keep the TT generation across consecutive `search` calls instead of
@@ -158,6 +164,8 @@ impl Searcher {
             tt: TranspositionTable::new(hash_mb),
             net: None,
             syzygy: None,
+            policy: None,
+            use_dtz: true,
             fast_eval: false,
             print_info: false,
             reuse_tt_between_searches: false,
@@ -215,11 +223,23 @@ impl Searcher {
         self.syzygy = syzygy;
     }
 
+    pub fn set_policy(&mut self, policy: Option<Arc<Policy>>) {
+        self.policy = policy;
+    }
+
     /// Tablebase WDL probe for the current position, if within range and loaded.
     #[inline]
-    fn probe_tablebase(&self, _ply: usize) -> Option<i32> {
+    fn probe_tablebase(&self, ply: usize) -> Option<i32> {
         let syzygy = self.syzygy.as_deref()?;
-        syzygy.probe_score(&self.board)
+        if self.use_dtz {
+            return syzygy.probe_score(&self.board);
+        }
+        let sign = syzygy.probe_wdl_signum(&self.board)?;
+        Some(match sign {
+            1 => TB_WIN - ply as i32,
+            -1 => -(TB_WIN - ply as i32),
+            _ => 0,
+        })
     }
 
     pub fn clear_state(&mut self) {
@@ -353,6 +373,7 @@ impl Searcher {
                 &self.killers[0],
                 NULL_MOVE,
                 &self.history,
+                self.policy.as_deref(),
             );
         }
         // Put TT move / best static move first for iteration 1.
@@ -1100,6 +1121,8 @@ impl Searcher {
         child: &Board,
         acc_next: &mut [Accumulator; 2],
     ) {
+        let compact = net.compact_threats();
+        let dim = if compact { threats::COMPACT_DIMENSIONS } else { threats::DIMENSIONS };
         for perspective in [Color::White, Color::Black] {
             let p = perspective as usize;
             if king_moved && perspective == us {
@@ -1117,15 +1140,23 @@ impl Searcher {
                 };
                 match ord {
                     std::cmp::Ordering::Less => {
-                        let idx = threats::index_for_perspective(rel_prev[i], perspective, king);
-                        if idx < threats::DIMENSIONS {
+                        let idx = if compact {
+                            threats::index_compact_for_perspective(rel_prev[i], perspective, king)
+                        } else {
+                            threats::index_for_perspective(rel_prev[i], perspective, king)
+                        };
+                        if idx < dim {
                             acc_next[p].remove_feature(threats::OFFSET + idx, net);
                         }
                         i += 1;
                     }
                     std::cmp::Ordering::Greater => {
-                        let idx = threats::index_for_perspective(rel_next[j], perspective, king);
-                        if idx < threats::DIMENSIONS {
+                        let idx = if compact {
+                            threats::index_compact_for_perspective(rel_next[j], perspective, king)
+                        } else {
+                            threats::index_for_perspective(rel_next[j], perspective, king)
+                        };
+                        if idx < dim {
                             acc_next[p].add_feature(threats::OFFSET + idx, net);
                         }
                         j += 1;
@@ -1451,6 +1482,7 @@ impl Searcher {
                 &self.killers[ply],
                 counter,
                 &self.history,
+                self.policy.as_deref(),
             );
             self.score_buf[ply][i] = score;
         }
@@ -1671,6 +1703,7 @@ impl Searcher {
                 &self.killers[ply],
                 counter,
                 &self.history,
+                self.policy.as_deref(),
             );
         }
 
@@ -1992,6 +2025,7 @@ fn score_move_meta(
     killers: &[Move; 2],
     countermove: Move,
     history: &[[[i32; 64]; 64]; 2],
+    policy: Option<&Policy>,
 ) -> i32 {
     if Some(mv) == tt_move {
         return 2_000_000;
@@ -2009,7 +2043,8 @@ fn score_move_meta(
         if mv == countermove {
             return 880_000;
         }
-        return history[stm][mv.from as usize][mv.to as usize];
+        let bonus = policy.map_or(0, |p| p.score(meta_moved(meta), mv.from, mv.to));
+        return history[stm][mv.from as usize][mv.to as usize] + bonus;
     }
     let moved = meta_moved(meta);
     let victim = meta_victim(meta);
@@ -2039,7 +2074,8 @@ fn score_move_meta(
     if mv == countermove {
         return 880_000;
     }
-    history[stm][mv.from as usize][mv.to as usize]
+    let bonus = policy.map_or(0, |p| p.score(meta_moved(meta), mv.from, mv.to));
+    history[stm][mv.from as usize][mv.to as usize] + bonus
 }
 
 /// Tunable search parameters. Defaults match the hand-tuned values; each can
@@ -2452,6 +2488,28 @@ mod tests {
     }
 
     #[test]
+    fn score_stop_ends_iterative_deepening_early() {
+        use crate::nnue::tests::synthetic_network;
+
+        let net = Arc::new(synthetic_network(1234));
+        let mut s = Searcher::new(4);
+        s.set_network(Some(net));
+        let board: Board =
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".parse().unwrap();
+        let limits = SearchLimits {
+            depth: Some(12),
+            score_stop: Some(1),
+            ..Default::default()
+        };
+        let res = s.search(&board, &[], &limits);
+        assert!(
+            res.depth >= 4 && res.depth < 12,
+            "expected early stop after depth 4, got depth {}",
+            res.depth
+        );
+    }
+
+    #[test]
     fn search_eval_matches_reference_plain_huge() {
         use crate::nnue::tests::synthetic_network_huge;
 
@@ -2554,6 +2612,7 @@ mod tests {
         let nets = [
             Arc::new(synthetic_threats_network(2025)),
             Arc::new(synthetic_threats_network_large(2026)),
+            Arc::new(crate::nnue::tests::synthetic_compact_threats_network(2027)),
         ];
         let lines: [(&str, &[&str]); 5] = [
             (
@@ -2616,6 +2675,7 @@ mod tests {
         for net in [
             Arc::new(synthetic_threats_network(4242)),
             Arc::new(synthetic_threats_network_large(4243)),
+            Arc::new(crate::nnue::tests::synthetic_compact_threats_network(4244)),
         ] {
             let mut s = Searcher::new(4);
             s.set_network(Some(Arc::clone(&net)));
@@ -2679,6 +2739,7 @@ mod tests {
         for net in [
             Arc::new(synthetic_threats_network(778)),
             Arc::new(synthetic_threats_network_large(779)),
+            Arc::new(crate::nnue::tests::synthetic_compact_threats_network(780)),
         ] {
             let mut s = Searcher::new(4);
             s.set_network(Some(Arc::clone(&net)));
