@@ -15,6 +15,7 @@ use cozy_chess::util::{display_uci_move, parse_uci_move};
 use cozy_chess::Board;
 
 use crate::nnue::Network;
+use crate::syzygy::Syzygy;
 use crate::search::{Searcher, SearchLimits};
 
 pub const ENGINE_NAME: &str = "Chessbot 0.1";
@@ -36,6 +37,7 @@ pub struct UciEngine {
     hash_mb: usize,
     threads: usize,
     network: Option<Arc<Network>>,
+    syzygy: Option<Arc<Syzygy>>,
     move_overhead_ms: u64,
 }
 
@@ -44,6 +46,16 @@ impl UciEngine {
         let hash_mb = 64;
         let searcher = Searcher::new(hash_mb);
         let stop = searcher.stop_token();
+        let syzygy = std::env::var("SYZYGY_PATH")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| match Syzygy::load(&p) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("SyzygyPath env ignored: {e}");
+                    None
+                }
+            });
         Self {
             board: Board::startpos(),
             history: Vec::new(),
@@ -53,6 +65,7 @@ impl UciEngine {
             hash_mb,
             threads: 1,
             network: None,
+            syzygy,
             move_overhead_ms: 10,
         }
     }
@@ -140,6 +153,7 @@ impl UciEngine {
         emit("option name Hash type spin default 64 min 1 max 4096");
         emit("option name Threads type spin default 1 min 1 max 64");
         emit("option name EvalFile type string default");
+        emit("option name SyzygyPath type string default");
         emit("option name Move Overhead type spin default 10 min 0 max 5000");
         emit("uciok");
     }
@@ -201,6 +215,23 @@ impl UciEngine {
                 self.network = net.clone();
                 if let Some(s) = self.searcher.as_mut() {
                     s.set_network(net);
+                }
+            }
+            "syzygypath" => {
+                let syzygy = if value.is_empty() || value == "<empty>" {
+                    None
+                } else {
+                    match Syzygy::load(&value) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            emit(&format!("info string SyzygyPath error: {e}"));
+                            None
+                        }
+                    }
+                };
+                self.syzygy = syzygy;
+                if let Some(s) = self.searcher.as_mut() {
+                    s.set_syzygy(self.syzygy.clone());
                 }
             }
             "move overhead" => {
@@ -344,6 +375,7 @@ impl UciEngine {
             s
         });
         searcher.set_network(self.network.clone());
+        searcher.set_syzygy(self.syzygy.clone());
         searcher.print_info = true;
         searcher.reset_stop();
 
@@ -413,6 +445,14 @@ pub fn run_bench(args: &[String]) {
         "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
     ];
     let mut searcher = Searcher::new(hash_mb);
+    if let Ok(path) = std::env::var("SYZYGY_PATH") {
+        if !path.is_empty() {
+            match Syzygy::load(&path) {
+                Ok(s) => searcher.set_syzygy(Some(s)),
+                Err(e) => eprintln!("SyzygyPath error: {e}"),
+            }
+        }
+    }
     if let Ok(path) = std::env::var("EVALFILE") {
         if !path.is_empty() {
             match Network::from_file(&path) {

@@ -4,6 +4,7 @@
 pub mod eval;
 pub mod nnue;
 pub mod search;
+pub mod syzygy;
 pub mod tt;
 pub mod uci;
 

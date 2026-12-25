@@ -10,6 +10,8 @@ path = "src/bin/engine.rs"
 
 [dependencies]
 cozy-chess.workspace = true
+shakmaty = "0.31"
+shakmaty-syzygy = "0.29"
 
 [features]
 default = []

@@ -42,6 +42,7 @@ struct Config {
     opening_candidates: u32,
     opening_quick_nodes: u64,
     mirror_augment: bool,
+    syzygy: Option<String>,
     quiet: bool,
 }
 
@@ -66,6 +67,7 @@ impl Default for Config {
             opening_candidates: 4,
             opening_quick_nodes: 256,
             mirror_augment: false,
+            syzygy: None,
             quiet: false,
         }
     }
@@ -93,6 +95,7 @@ fn usage() {
            --opening-margin CP            top-k window around the best static eval (default 50)\n\
            --opening-candidates N         maximum candidate moves in the window (default 4)\n\
            --opening-quick-nodes N        nodes per shortlisted move search (default 256)\n\
+           --syzygy DIR            Syzygy tablebase directory for <=5-piece adjudication (or env SYZYGY_PATH)\n\
            --mirror-augment        also write a horizontally mirrored copy of every game (doubles training data)\n\
            --quiet          suppress progress output\n\
            --help"
@@ -139,6 +142,7 @@ fn parse_args() -> Config {
                 cfg.opening_quick_nodes = next().parse().unwrap_or(256).max(16)
             }
             "--mirror-augment" => cfg.mirror_augment = true,
+            "--syzygy" => cfg.syzygy = Some(next()),
             "--quiet" => cfg.quiet = true,
             "--help" | "-h" => {
                 usage();
@@ -780,6 +784,29 @@ fn play_game(
             outcome = Some(GameOutcome::Draw(DrawType::Repetition));
             break;
         }
+        if let Some(sy) = searcher.syzygy.as_deref() {
+            if let Some(sign) = sy.probe_wdl_signum(&board) {
+                let stm2 = board.side_to_move();
+                outcome = Some(match sign {
+                    1 => {
+                        if stm2 == Color::White {
+                            GameOutcome::WhiteWin(WinType::Adjudication)
+                        } else {
+                            GameOutcome::BlackWin(WinType::Adjudication)
+                        }
+                    }
+                    -1 => {
+                        if stm2 == Color::White {
+                            GameOutcome::BlackWin(WinType::Adjudication)
+                        } else {
+                            GameOutcome::WhiteWin(WinType::Adjudication)
+                        }
+                    }
+                    _ => GameOutcome::Draw(DrawType::Adjudication),
+                });
+                break;
+            }
+        }
 
         // Early adjudication.
         if mate_found {
@@ -863,6 +890,21 @@ fn main() {
         None => None,
     };
 
+    let syzygy_path = cfg
+        .syzygy
+        .clone()
+        .or_else(|| std::env::var("SYZYGY_PATH").ok().filter(|p| !p.is_empty()));
+    let syzygy = match syzygy_path.as_deref() {
+        Some(path) => match engine::syzygy::Syzygy::load(path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("warning: SyzygyPath '{path}' ignored: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
     let paths = shard_paths(&cfg);
     for p in &paths {
         if let Some(parent) = Path::new(p).parent() {
@@ -893,6 +935,7 @@ fn main() {
         let cfg_t = cfg.clone();
         let book_t = Arc::clone(&book);
         let net_t = network.clone();
+        let syzygy_t = syzygy.clone();
         let next_game_t = Arc::clone(&next_game);
         let path = paths[tid].clone();
         let seed_t = cfg.seed.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -903,6 +946,7 @@ fn main() {
             let mut rng = Rng::new(seed_t);
             let mut searcher = Searcher::new(cfg_t.hash_mb);
             searcher.set_network(net_t);
+            searcher.set_syzygy(syzygy_t);
             searcher.print_info = false;
             searcher.reuse_tt_between_searches = true;
             let mut stats = Stats::default();

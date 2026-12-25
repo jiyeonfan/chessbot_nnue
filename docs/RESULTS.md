@@ -660,3 +660,22 @@ made games too short/decisive and was replaced.
   `max_eval=1000` and remains strongly negative (−96.4 ± 15.8 Elo); it stays
   parked as opt-in. Threat features and Syzygy tablebases remain future work
   (not implemented).
+
+
+### Syzygy tablebases (<= 5 pieces)
+
+- `scripts/fetch_syzygy.sh` downloads the Lichess 3-4-5 WDL (`.rtbw`) and DTZ
+  (`.rtbz`) tables (145 + 145 files) from
+  `https://tablebase.lichess.ovh/tables/standard/3-4-5-{wdl,dtz}/` into
+  `third_party/syzygy/` (resumable; background job).
+- Engine (`crates/engine/src/syzygy.rs`): `shakmaty` + `shakmaty-syzygy`
+  probing, loaded from `SYZYGY_PATH` or the UCI `SyzygyPath` option. Positions
+  with 3–5 pieces are probed in `negamax` and `qsearch`: a proven win/loss
+  returns `±(TB_WIN - ply)` (`TB_WIN = 25_000`), draws return 0.
+- Datagen: `--syzygy DIR` (or `SYZYGY_PATH`) adjudicates games as soon as they
+  enter <= 5-piece tablebase range, ending endgames early with exact outcomes.
+- Harness: exports `SYZYGY_PATH` automatically when `third_party/syzygy`
+  contains the tables (both fastchess engines and datagen inherit it).
+- Unit tests cover FEN→shakmaty conversion and KQK win/loss/draw probes.
+- Threat features (`Full_Threats`-style piece-attack inputs) remain future
+  work (not implemented).

@@ -165,6 +165,7 @@ Key harness defaults (all overridable via environment variables):
 | SPRT | 3,000 rounds (6,000 games max, ~±8 Elo), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
+| Syzygy | 3-4-5 piece tables in `third_party/syzygy/`; auto-enabled when present (`SYZYGY_PATH` exported to engines and datagen) | `SYZYGY_PATH`, `SYZYGY_DIR` (downloader) |
 
 Every generation logs to `logs/gen-<N>.log` and `logs/sprt-gen-<N>.log`
 (PGN alongside). The harness logs `replay-window` and `scale:` lines with
@@ -219,6 +220,7 @@ with score and implied Elo per band.
 
 ```bash
 scripts/fetch_stockfish.sh     # download Stockfish 19 into third_party/stockfish/stockfish
+scripts/fetch_syzygy.sh        # download Lichess 3-4-5 Syzygy WDL/DTZ tables into third_party/syzygy/
 ./h2h.sh                       # run full ladder from h2h.yaml
 ./h2h.sh --dry-run             # print planned fastchess commands
 ./h2h.sh --elo 1500,1800       # run selected bands only
@@ -226,6 +228,23 @@ scripts/fetch_stockfish.sh     # download Stockfish 19 into third_party/stockfis
 
 See [`docs/H2H.md`](docs/H2H.md) for the config schema, output format,
 smoke-test recipe, and troubleshooting.
+
+### Syzygy tablebases (<= 5 pieces)
+
+`scripts/fetch_syzygy.sh` downloads the 145 WDL (`.rtbw`) and 145 DTZ (`.rtbz`)
+Lichess 3-4-5 tables (~940 MB) into `third_party/syzygy/` (resumable, safe to
+re-run). When `third_party/syzygy/KQvK.rtbw` and `KQvK.rtbz` exist, `harness.sh`
+exports `SYZYGY_PATH` so both the engines (including fastchess) and datagen
+pick it up; it can also be set manually.
+
+- Engine: `SyzygyPath` UCI option or `SYZYGY_PATH` env. Positions with 3–5
+  pieces are probed in negamax and qsearch (`±(25000 − ply)` for wins/losses,
+  `0` for draws).
+- Datagen: `--syzygy DIR` (or `SYZYGY_PATH`) adjudicates a game as soon as it
+  enters <= 5-piece range using the exact tablebase outcome.
+- Tests: `SYZYGY_PATH=$PWD/third_party/syzygy cargo test --release -p engine syzygy`
+  checks FEN conversion and KQK/KBK win/loss/draw probes (skipped when no
+  tables are present).
 
 ### Build, test, and verify
 

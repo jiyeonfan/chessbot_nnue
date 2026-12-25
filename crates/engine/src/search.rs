@@ -16,6 +16,7 @@ use cozy_chess::{
 
 use crate::eval::{self, MATERIAL};
 use crate::nnue::{Accumulator, AccumulatorLarge, Network, HIDDEN_SIZE, HIDDEN_SIZE_LARGE};
+use crate::syzygy::{Syzygy, TB_WIN};
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
 };
@@ -89,6 +90,7 @@ pub fn unpack_move(v: u16) -> Option<Move> {
 pub struct Searcher {
     pub tt: TranspositionTable,
     pub net: Option<Arc<Network>>,
+    pub syzygy: Option<Arc<Syzygy>>,
     fast_eval: bool,
     pub print_info: bool,
     /// Keep the TT generation across consecutive `search` calls instead of
@@ -144,6 +146,7 @@ impl Searcher {
         Self {
             tt: TranspositionTable::new(hash_mb),
             net: None,
+            syzygy: None,
             fast_eval: false,
             print_info: false,
             reuse_tt_between_searches: false,
@@ -194,6 +197,22 @@ impl Searcher {
     pub fn set_network(&mut self, net: Option<Arc<Network>>) {
         self.fast_eval = net.as_deref().is_some_and(Network::can_fast_eval);
         self.net = net;
+    }
+
+    pub fn set_syzygy(&mut self, syzygy: Option<Arc<Syzygy>>) {
+        self.syzygy = syzygy;
+    }
+
+    /// Tablebase WDL probe for the current position, if within range and loaded.
+    #[inline]
+    fn probe_tablebase(&self, ply: usize) -> Option<i32> {
+        let syzygy = self.syzygy.as_deref()?;
+        let sign = syzygy.probe_wdl_signum(&self.board)?;
+        Some(match sign {
+            1 => TB_WIN - ply as i32,
+            -1 => -(TB_WIN - ply as i32),
+            _ => 0,
+        })
     }
 
     pub fn clear_state(&mut self) {
@@ -1019,6 +1038,10 @@ impl Searcher {
             return 0;
         }
 
+        if let Some(score) = self.probe_tablebase(ply) {
+            return score;
+        }
+
         let key = self.key_stack[ply];
         let probe = self.tt.probe(key, ply);
         let tt_move = probe.and_then(|p| unpack_move(p.mv));
@@ -1265,6 +1288,10 @@ impl Searcher {
             || self.insufficient_material()
         {
             return 0;
+        }
+
+        if let Some(score) = self.probe_tablebase(ply) {
+            return score;
         }
 
         let in_check = !self.board.checkers().is_empty();

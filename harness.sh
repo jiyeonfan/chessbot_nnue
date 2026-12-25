@@ -11,6 +11,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")"
 ROOT="$(pwd)"
 
+# Optional Syzygy tablebases (<=5 pieces): engines and datagen pick up
+# SYZYGY_PATH from the environment when the 3-4-5 tables are present.
+if [ -z "${SYZYGY_PATH:-}" ] && [ -s "$ROOT/third_party/syzygy/KQvK.rtbw" ] && [ -s "$ROOT/third_party/syzygy/KQvK.rtbz" ]; then
+  export SYZYGY_PATH="$ROOT/third_party/syzygy"
+fi
+
 # ---- Paths -----------------------------------------------------------------
 REPLAY_DIR="${HARNESS_REPLAY_DIR:-$ROOT/data/replay}"
 NETS_DIR="${HARNESS_NETS_DIR:-$ROOT/nets}"
