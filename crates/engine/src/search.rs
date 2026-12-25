@@ -16,7 +16,7 @@ use cozy_chess::{
 
 use crate::eval::{self, MATERIAL};
 use crate::nnue::{Accumulator, AccumulatorLarge, Network, HIDDEN_SIZE, HIDDEN_SIZE_LARGE};
-use crate::syzygy::{Syzygy, TB_WIN};
+use crate::syzygy::Syzygy;
 use crate::threats;
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
@@ -47,6 +47,9 @@ pub struct SearchLimits {
     pub infinite: bool,
     /// Extra safety margin subtracted from clock allocations (ms).
     pub move_overhead: u64,
+    /// Soft score stop: after completing an iteration at depth >= 4, stop if
+    /// `|score| >= threshold`. Used by datagen to cut decided labels short.
+    pub score_stop: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -206,14 +209,9 @@ impl Searcher {
 
     /// Tablebase WDL probe for the current position, if within range and loaded.
     #[inline]
-    fn probe_tablebase(&self, ply: usize) -> Option<i32> {
+    fn probe_tablebase(&self, _ply: usize) -> Option<i32> {
         let syzygy = self.syzygy.as_deref()?;
-        let sign = syzygy.probe_wdl_signum(&self.board)?;
-        Some(match sign {
-            1 => TB_WIN - ply as i32,
-            -1 => -(TB_WIN - ply as i32),
-            _ => 0,
-        })
+        syzygy.probe_score(&self.board)
     }
 
     pub fn clear_state(&mut self) {
@@ -370,7 +368,7 @@ impl Searcher {
             }
             // Aspiration windows: search around the previous iteration score
             // and widen on a fail low/high.
-            let mut delta = 30i32;
+            let mut delta = tune().asp_delta;
             let mut alpha_asp = if depth >= 4 { (best_score - delta).max(-INF) } else { -INF };
             let mut beta_asp = if depth >= 4 { (best_score + delta).min(INF) } else { INF };
             let mut local_best: Option<Move>;
@@ -482,6 +480,11 @@ impl Searcher {
             }
             if best_score.abs() > MATE_THRESHOLD {
                 break;
+            }
+            if let Some(threshold) = limits.score_stop {
+                if depth >= 4 && best_score.abs() >= threshold {
+                    break;
+                }
             }
         }
 
@@ -1215,8 +1218,8 @@ impl Searcher {
 
         // Reverse futility pruning (static null move): if a shallow search is
         // already well above beta, trust the static eval instead of searching.
-        if !in_check && depth <= 5 && beta.abs() < MATE_THRESHOLD {
-            if static_eval - 120 * depth >= beta {
+        if !in_check && depth <= tune().rfp_max_depth && beta.abs() < MATE_THRESHOLD {
+            if static_eval - tune().rfp_margin * depth >= beta {
                 return static_eval;
             }
         }
@@ -1225,7 +1228,7 @@ impl Searcher {
         // if we still beat beta the position is likely a cutoff.
         if allow_null
             && !in_check
-            && depth >= 3
+            && depth >= tune().nmp_min_depth
             && beta.abs() < MATE_THRESHOLD
             && self.board.halfmove_clock() < 90
             && self.has_non_pawn_material(self.board.side_to_move())
@@ -1238,7 +1241,7 @@ impl Searcher {
                 let null_key = self.board.hash();
                 self.key_stack[ply + 1] = null_key;
                 self.tt.prefetch(null_key);
-                let r = 2 + depth / 6;
+                let r = tune().nmp_base + depth / tune().nmp_div;
                 let score = -self.negamax(depth - 1 - r, -beta, -beta + 1, ply + 1, false);
                 self.unmake_move(ply);
                 if self.aborted {
@@ -1332,7 +1335,9 @@ impl Searcher {
             // Shallow-depth pruning of quiet moves that cannot raise alpha.
             if quiet && !in_check && best_score > -MATE_THRESHOLD {
                 // Futility pruning.
-                if depth <= 4 && static_eval + 120 * depth + 60 <= alpha {
+                if depth <= tune().fut_max_depth
+                    && static_eval + tune().fut_margin * depth + tune().fut_base <= alpha
+                {
                     continue;
                 }
                 // Late move pruning (non-PV nodes only).
@@ -1547,7 +1552,7 @@ impl Searcher {
                 if gain > 0 {
                     // Delta pruning: even winning the captured piece cannot
                     // reach alpha.
-                    if stand_pat + gain + 120 <= alpha {
+                    if stand_pat + gain + tune().delta_margin <= alpha {
                         continue;
                     }
                     // Static exchange evaluation: skip captures that lose material.
@@ -1883,14 +1888,89 @@ fn score_move_meta(
     history[stm][mv.from as usize][mv.to as usize]
 }
 
+/// Tunable search parameters. Defaults match the hand-tuned values; each can
+/// be overridden through an environment variable for SPRT/SPSA tuning
+/// without recompiling.
+#[derive(Clone, Copy, Debug)]
+pub struct TuneParams {
+    pub rfp_margin: i32,
+    pub rfp_max_depth: i32,
+    pub fut_margin: i32,
+    pub fut_base: i32,
+    pub fut_max_depth: i32,
+    pub nmp_base: i32,
+    pub nmp_div: i32,
+    pub nmp_min_depth: i32,
+    pub lmr_a: f64,
+    pub lmr_b: f64,
+    pub lmp1: usize,
+    pub lmp2: usize,
+    pub lmp3: usize,
+    pub asp_delta: i32,
+    pub delta_margin: i32,
+}
+
+impl Default for TuneParams {
+    fn default() -> Self {
+        Self {
+            rfp_margin: 120,
+            rfp_max_depth: 5,
+            fut_margin: 120,
+            fut_base: 60,
+            fut_max_depth: 4,
+            nmp_base: 2,
+            nmp_div: 6,
+            nmp_min_depth: 3,
+            lmr_a: 0.75,
+            lmr_b: 2.25,
+            lmp1: 4,
+            lmp2: 7,
+            lmp3: 12,
+            asp_delta: 30,
+            delta_margin: 120,
+        }
+    }
+}
+
+fn env_param<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Parsed `SEARCH_*` environment overrides (read once per process).
+#[inline]
+pub fn tune() -> &'static TuneParams {
+    static PARAMS: std::sync::OnceLock<TuneParams> = std::sync::OnceLock::new();
+    PARAMS.get_or_init(|| {
+        let d = TuneParams::default();
+        TuneParams {
+            rfp_margin: env_param("SEARCH_RFP_MARGIN", d.rfp_margin),
+            rfp_max_depth: env_param("SEARCH_RFP_DEPTH", d.rfp_max_depth),
+            fut_margin: env_param("SEARCH_FUT_MARGIN", d.fut_margin),
+            fut_base: env_param("SEARCH_FUT_BASE", d.fut_base),
+            fut_max_depth: env_param("SEARCH_FUT_DEPTH", d.fut_max_depth),
+            nmp_base: env_param("SEARCH_NMP_BASE", d.nmp_base),
+            nmp_div: env_param("SEARCH_NMP_DIV", d.nmp_div),
+            nmp_min_depth: env_param("SEARCH_NMP_MIN_DEPTH", d.nmp_min_depth),
+            lmr_a: env_param("SEARCH_LMR_A", d.lmr_a),
+            lmr_b: env_param("SEARCH_LMR_B", d.lmr_b),
+            lmp1: env_param("SEARCH_LMP1", d.lmp1),
+            lmp2: env_param("SEARCH_LMP2", d.lmp2),
+            lmp3: env_param("SEARCH_LMP3", d.lmp3),
+            asp_delta: env_param("SEARCH_ASP_DELTA", d.asp_delta),
+            delta_margin: env_param("SEARCH_DELTA_MARGIN", d.delta_margin),
+        }
+    })
+}
+
 /// Precomputed late-move-reduction table (avoids `ln` calls per candidate move).
 fn lmr_table() -> &'static [[i8; 64]; 33] {
     static TABLE: std::sync::OnceLock<[[i8; 64]; 33]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
+        let p = tune();
         let mut t = [[0i8; 64]; 33];
         for d in 1..33usize {
             for m in 1..64usize {
-                let r = (0.75 + ((d as f64).ln() * (m as f64).ln()) / 2.25).round() as i8;
+                let r = (p.lmr_a + ((d as f64).ln() * (m as f64).ln()) / p.lmr_b).round() as i8;
                 t[d][m] = r;
             }
         }
@@ -1915,10 +1995,11 @@ fn lmr(depth: i32, move_num: usize, is_pv: bool) -> i32 {
 /// given shallow depth (non-PV nodes only).
 #[inline]
 fn lmp_threshold(depth: i32) -> usize {
+    let p = tune();
     match depth {
-        1 => 4,
-        2 => 7,
-        3 => 12,
+        1 => p.lmp1,
+        2 => p.lmp2,
+        3 => p.lmp3,
         _ => usize::MAX,
     }
 }

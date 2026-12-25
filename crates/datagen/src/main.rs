@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use viriformat::chess::board::{Board as VBoard, DrawType, GameOutcome, WinType};
 use viriformat::chess::chessmove::{Move as VMove, MoveFlags};
 use viriformat::chess::piece::PieceType as VPieceType;
 use viriformat::chess::types::Square as VSquare;
-use viriformat::dataformat::Game;
+use viriformat::dataformat::{Game, WDL};
 
 #[derive(Clone)]
 struct Config {
@@ -44,6 +44,19 @@ struct Config {
     mirror_augment: bool,
     syzygy: Option<String>,
     quiet: bool,
+    // Training-filter-aware datagen controls.
+    tiered: bool,
+    cheap_nodes: u64,
+    max_eval: i32,
+    min_ply: u32,
+    min_pieces: u32,
+    filter_check: bool,
+    filter_tactical: bool,
+    store_trainable: bool,
+    tb_samples: usize,
+    tb_label_cp: i16,
+    relabel_in: Option<String>,
+    relabel_contested: i32,
 }
 
 impl Default for Config {
@@ -69,6 +82,18 @@ impl Default for Config {
             mirror_augment: false,
             syzygy: None,
             quiet: false,
+            tiered: false,
+            cheap_nodes: 1500,
+            max_eval: 1000,
+            min_ply: 16,
+            min_pieces: 4,
+            filter_check: true,
+            filter_tactical: true,
+            store_trainable: false,
+            tb_samples: 0,
+            tb_label_cp: 900,
+            relabel_in: None,
+            relabel_contested: 0,
         }
     }
 }
@@ -96,7 +121,19 @@ fn usage() {
            --opening-candidates N         maximum candidate moves in the window (default 4)\n\
            --opening-quick-nodes N        nodes per shortlisted move search (default 256)\n\
            --syzygy DIR            Syzygy tablebase directory for <=5-piece adjudication (or env SYZYGY_PATH)\n\
-           --mirror-augment        also write a horizontally mirrored copy of every game (doubles training data)\n\
+           --mirror-augment        also write horizontally mirrored suffixes (from the first position without castling rights)\n\
+           --tiered                cheap search for labels the training filter discards, deep search (--nodes) for trainable ones\n\
+           --cheap-nodes N         soft node budget for filtered/cheap positions in tiered mode (default 1500)\n\
+           --max-eval CP           training filter |eval| threshold for tiered search/storage (default 1000)\n\
+           --min-ply N             training filter minimum ply (default 16)\n\
+           --min-pieces N          training filter minimum pieces (default 4)\n\
+           --filter-check BOOL     training filter: skip positions in check (default true)\n\
+           --filter-tactical BOOL  training filter: skip positions after captures/promotions (default true)\n\
+           --store-trainable       write only positions passing the training filter (splits games into runs)\n\
+           --tb-samples N          append N-ply Syzygy-labeled sample games at <=5-piece game end (default 0 = off)\n\
+           --tb-label-cp CP        eval label magnitude for tablebase wins/losses (default 900, must be < --max-eval)\n\
+           --relabel-in PATH       relabel mode: read .vf shard/dir, deep-search trainable positions, write --out\n\
+           --relabel-contested CP  relabel only positions with |recorded eval| < CP (0 = all eligible)\n\
            --quiet          suppress progress output\n\
            --help"
     );
@@ -143,6 +180,18 @@ fn parse_args() -> Config {
             }
             "--mirror-augment" => cfg.mirror_augment = true,
             "--syzygy" => cfg.syzygy = Some(next()),
+            "--tiered" => cfg.tiered = true,
+            "--cheap-nodes" => cfg.cheap_nodes = next().parse().unwrap_or(1500).max(16),
+            "--max-eval" => cfg.max_eval = next().parse().unwrap_or(1000),
+            "--min-ply" => cfg.min_ply = next().parse().unwrap_or(16),
+            "--min-pieces" => cfg.min_pieces = next().parse().unwrap_or(4),
+            "--filter-check" => cfg.filter_check = parse_bool(&next()),
+            "--filter-tactical" => cfg.filter_tactical = parse_bool(&next()),
+            "--store-trainable" => cfg.store_trainable = true,
+            "--tb-samples" => cfg.tb_samples = next().parse().unwrap_or(0),
+            "--tb-label-cp" => cfg.tb_label_cp = next().parse().unwrap_or(900),
+            "--relabel-in" => cfg.relabel_in = Some(next()),
+            "--relabel-contested" => cfg.relabel_contested = next().parse().unwrap_or(0),
             "--quiet" => cfg.quiet = true,
             "--help" | "-h" => {
                 usage();
@@ -647,27 +696,159 @@ fn mirror_viri_move(mv: VMove) -> VMove {
     }
 }
 
-/// Returns a horizontally mirrored copy of the game, or `None` if the game
-/// contains a castling move: mirrored castling rights are not legal standard
-/// chess (kings are not on the e-file), so such games cannot be mirrored.
-fn make_mirrored_game(
-    initial_board: &Board,
+fn parse_bool(value: &str) -> bool {
+    matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// Ply index matching viriformat's `Board::ply()` for the same position.
+fn board_ply(board: &Board) -> u32 {
+    let fm = board.fullmove_number().saturating_sub(1) as u32;
+    fm * 2 + u32::from(board.side_to_move() == Color::Black)
+}
+
+/// Mirrors viriformat's `Board::is_tactical(mv)` for a cozy move.
+fn is_tactical_move(board: &Board, mv: Move) -> bool {
+    mv.promotion.is_some()
+        || (board.piece_on(mv.from) == Some(Piece::Pawn) && mv.from.file() != mv.to.file())
+        || board.color_on(mv.to) == Some(!board.side_to_move())
+}
+
+/// True when the position before `mv` would pass the trainer's builtin
+/// filter (same conditions as `viriformat::dataformat::Filter::should_filter`).
+fn label_kept(cfg: &Config, board: &Board, mv: Move, eval_white: i32) -> bool {
+    if board_ply(board) < cfg.min_ply {
+        return false;
+    }
+    if eval_white.abs() >= cfg.max_eval {
+        return false;
+    }
+    if (board.occupied().len() as u32) < cfg.min_pieces {
+        return false;
+    }
+    if cfg.filter_tactical && is_tactical_move(board, mv) {
+        return false;
+    }
+    if cfg.filter_check && !board.checkers().is_empty() {
+        return false;
+    }
+    true
+}
+
+fn has_no_castling_rights(board: &Board) -> bool {
+    [Color::White, Color::Black].iter().all(|&c| {
+        let r = board.castle_rights(c);
+        r.short.is_none() && r.long.is_none()
+    })
+}
+
+/// Appends the horizontally mirrored suffix of a game (or contiguous run of
+/// positions): mirroring starts at the first position where neither side has
+/// castling rights, because standard castling requires the king on the e-file
+/// and the mirrored king would be on the d-file. `boards[i]` is the position
+/// before `moves[i]`.
+fn append_mirrored_games(
+    boards: &[Board],
     moves: &[(VMove, i16)],
     outcome: GameOutcome,
-) -> Option<Game> {
-    if moves.iter().any(|(mv, _)| mv.is_castle()) {
-        return None;
+    out: &mut Vec<Game>,
+    stored_positions: &mut u64,
+) {
+    let Some(k) = boards.iter().position(|b| has_no_castling_rights(b)) else {
+        return;
+    };
+    if k >= moves.len() {
+        return;
     }
-    let fen = board_to_fen(initial_board);
+    let fen = format!("{}", boards[k]);
     let mirrored_fen = mirror_fen(&fen);
-    let mirrored_board: Board = mirrored_fen
-        .parse()
-        .unwrap_or_else(|e| panic!("bad mirrored FEN '{mirrored_fen}': {e}"));
-    let mirrored_moves: Vec<(VMove, i16)> = moves
+    let Ok(mirrored_board) = mirrored_fen.parse::<Board>() else {
+        return;
+    };
+    let mirrored_moves: Vec<(VMove, i16)> = moves[k..]
         .iter()
         .map(|&(mv, ev)| (mirror_viri_move(mv), ev))
         .collect();
-    Some(make_viri_game(&mirrored_board, &mirrored_moves, outcome))
+    if mirrored_moves.iter().any(|(mv, _)| mv.is_castle()) {
+        return;
+    }
+    let game = make_viri_game(&mirrored_board, &mirrored_moves, outcome);
+    *stored_positions += mirrored_moves.len() as u64;
+    out.push(game);
+}
+
+/// Generates a short tablebase-labeled sample game from the final position of
+/// a game when it is in <=5-piece range: random legal moves, each position
+/// labeled with its exact WDL signum scaled to `label_cp` (+ wins, - losses,
+/// 0 draws). No search is used.
+fn make_tb_sample_games(
+    searcher: &Searcher,
+    start: &Board,
+    rng: &mut Rng,
+    max_plies: usize,
+    label_cp: i16,
+) -> Vec<Game> {
+    let mut games = Vec::new();
+    let Some(sy) = searcher.syzygy.as_deref() else {
+        return games;
+    };
+    if !engine::syzygy::in_tablebase_range(start) {
+        return games;
+    }
+    let Some(first_sign) = sy.probe_wdl_signum(start) else {
+        return games;
+    };
+    let stm = start.side_to_move();
+    let outcome = match first_sign {
+        1 => {
+            if stm == Color::White {
+                GameOutcome::WhiteWin(WinType::Adjudication)
+            } else {
+                GameOutcome::BlackWin(WinType::Adjudication)
+            }
+        }
+        -1 => {
+            if stm == Color::White {
+                GameOutcome::BlackWin(WinType::Adjudication)
+            } else {
+                GameOutcome::WhiteWin(WinType::Adjudication)
+            }
+        }
+        _ => GameOutcome::Draw(DrawType::Adjudication),
+    };
+    let mut board = start.clone();
+    let mut boards: Vec<Board> = Vec::with_capacity(max_plies);
+    let mut moves: Vec<(VMove, i16)> = Vec::with_capacity(max_plies);
+    for _ in 0..max_plies {
+        let Some(sign) = sy.probe_wdl_signum(&board) else {
+            break;
+        };
+        let mut legal = [Move { from: Square::A1, to: Square::A1, promotion: None }; 256];
+        let mut n = 0usize;
+        board.generate_moves(|pm| {
+            for mv in pm {
+                if n < legal.len() {
+                    legal[n] = mv;
+                    n += 1;
+                }
+            }
+            false
+        });
+        if n == 0 {
+            break;
+        }
+        let mv = legal[rng.range(n as u64) as usize];
+        boards.push(board.clone());
+        moves.push((to_viri_move(&board, mv), (sign as i16) * label_cp));
+        board.play_unchecked(mv);
+    }
+    if moves.is_empty() {
+        return games;
+    }
+    let mut stored = 0u64;
+    games.push(make_viri_game(start, &moves, outcome));
+    stored += moves.len() as u64;
+    append_mirrored_games(&boards, &moves, outcome, &mut games, &mut stored);
+    games
 }
 
 fn play_game(
@@ -675,7 +856,7 @@ fn play_game(
     book: &Book,
     rng: &mut Rng,
     cfg: &Config,
-) -> (Game, Option<Game>, Stats, HyperLogLog) {
+) -> (Vec<Game>, Stats, HyperLogLog) {
     // Pick a random opening-book position. Opening diversity comes from
     // randomized top-k moves during the first plies of each game (Stockfish
     // gensfen style) instead of uniformly random opening plies.
@@ -689,11 +870,12 @@ fn play_game(
     if board.status() != cozy_chess::GameStatus::Ongoing || is_insufficient_material(&board) {
         // Degenerate opening result: return an empty draw game (no moves).
         let game = make_viri_game(&board, &[], GameOutcome::Draw(DrawType::Adjudication));
-        return (game, None, Stats { games: 1, draws: 1, ..Default::default() }, hll);
+        return (vec![game], Stats { games: 1, draws: 1, ..Default::default() }, hll);
     }
 
     let initial_board = board.clone();
-    let mut moves: Vec<(VMove, i16)> = Vec::with_capacity(cfg.max_plies);
+    let mut boards: Vec<Board> = Vec::with_capacity(cfg.max_plies);
+    let mut moves: Vec<(VMove, i16, bool)> = Vec::with_capacity(cfg.max_plies);
     let mut nodes_used = 0u64;
     let mut white_eval_streak = 0i32;
     let mut black_eval_streak = 0i32;
@@ -704,10 +886,28 @@ fn play_game(
     for ply in 0..cfg.max_plies {
         let lo = (cfg.nodes * 3 / 4).max(8);
         let hi = (cfg.nodes * 5 / 4).max(lo);
-        let soft = lo + rng.range(hi - lo + 1);
+        let deep_soft = lo + rng.range(hi - lo + 1);
+        // Tiered budget: positions whose labels would be discarded by the
+        // training filter (opening window, in check, low material) only get a
+        // cheap search to pick a move; trainable positions get the deep budget
+        // with a soft score stop once |eval| reaches the filter threshold.
+        let cheap = cfg.tiered
+            && (board_ply(&board) < cfg.min_ply
+                || (board.occupied().len() as u32) < cfg.min_pieces
+                || (cfg.filter_check && !board.checkers().is_empty()));
+        let (soft, score_stop) = if cheap {
+            let clo = (cfg.cheap_nodes * 3 / 4).max(8);
+            let chi = (cfg.cheap_nodes * 5 / 4).max(clo);
+            (clo + rng.range(chi - clo + 1), None)
+        } else if cfg.tiered {
+            (deep_soft, Some(cfg.max_eval))
+        } else {
+            (deep_soft, None)
+        };
         let limits = SearchLimits {
             soft_nodes: Some(soft),
             nodes: Some(soft.saturating_mul(3)),
+            score_stop,
             ..Default::default()
         };
         searcher.reset_stop();
@@ -747,7 +947,9 @@ fn play_game(
         let score_white = if stm == Color::Black { -score_stm } else { score_stm };
         let eval_clamped = score_white.clamp(-30_000, 30_000) as i16;
         hll.add(board.hash());
-        moves.push((to_viri_move(&board, chosen), eval_clamped));
+        let keep = !cfg.store_trainable || label_kept(cfg, &board, chosen, score_white);
+        boards.push(board.clone());
+        moves.push((to_viri_move(&board, chosen), eval_clamped, keep));
 
         let mate_found = score_stm.abs() > 29_000;
         let forced_winner_white = score_stm > 0 && stm == Color::White
@@ -847,9 +1049,56 @@ fn play_game(
     }
 
     let outcome = outcome.unwrap_or(GameOutcome::Draw(DrawType::Adjudication));
+    let mut games: Vec<Game> = Vec::new();
+    let mut stored_positions = 0u64;
+    if cfg.store_trainable {
+        // Split into maximal contiguous runs of trainable positions: a Game's
+        // moves must stay contiguous so the loader can reconstruct the boards,
+        // and each run's initial position carries the original ply/fullmove.
+        let mut i = 0usize;
+        while i < moves.len() {
+            if !moves[i].2 {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < moves.len() && moves[i].2 {
+                i += 1;
+            }
+            let run_end = i;
+            let run_moves: Vec<(VMove, i16)> = moves[run_start..run_end]
+                .iter()
+                .map(|&(mv, ev, _)| (mv, ev))
+                .collect();
+            stored_positions += run_moves.len() as u64;
+            games.push(make_viri_game(&boards[run_start], &run_moves, outcome));
+            if cfg.mirror_augment {
+                append_mirrored_games(
+                    &boards[run_start..run_end],
+                    &run_moves,
+                    outcome,
+                    &mut games,
+                    &mut stored_positions,
+                );
+            }
+        }
+    } else {
+        let plain_moves: Vec<(VMove, i16)> = moves.iter().map(|&(mv, ev, _)| (mv, ev)).collect();
+        stored_positions += plain_moves.len() as u64;
+        games.push(make_viri_game(&initial_board, &plain_moves, outcome));
+        if cfg.mirror_augment {
+            append_mirrored_games(&boards, &plain_moves, outcome, &mut games, &mut stored_positions);
+        }
+    }
+    if cfg.tb_samples > 0 {
+        for g in make_tb_sample_games(searcher, &board, rng, cfg.tb_samples, cfg.tb_label_cp) {
+            stored_positions += g.len() as u64;
+            games.push(g);
+        }
+    }
     let mut stats = Stats {
         games: 1,
-        positions: moves.len() as u64,
+        positions: stored_positions,
         nodes: nodes_used,
         ..Default::default()
     };
@@ -858,13 +1107,7 @@ fn play_game(
         GameOutcome::BlackWin(_) => stats.black_wins = 1,
         _ => stats.draws = 1,
     }
-    let game = make_viri_game(&initial_board, &moves, outcome);
-    let mirror = if cfg.mirror_augment {
-        make_mirrored_game(&initial_board, &moves, outcome)
-    } else {
-        None
-    };
-    (game, mirror, stats, hll)
+    (games, stats, hll)
 }
 
 fn shard_paths(cfg: &Config) -> Vec<String> {
@@ -876,9 +1119,191 @@ fn shard_paths(cfg: &Config) -> Vec<String> {
     }
 }
 
+fn collect_vf_files(path: &str) -> Vec<String> {
+    let p = Path::new(path);
+    if p.is_file() {
+        return vec![path.to_string()];
+    }
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(p) {
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if ep.extension().and_then(|s| s.to_str()) == Some("vf") {
+                files.push(ep.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Relabel mode: reads .vf shards, deep-searches positions that pass the
+/// training filter (and optional contestedness threshold) with the loaded
+/// network, replaces their recorded eval with the new search score, and writes
+/// the games to `--out` (per-thread shards when `--threads > 1`).
+fn run_relabel(cfg: &Config, network: Option<Arc<Network>>, syzygy: Option<Arc<engine::syzygy::Syzygy>>) {
+    let input = cfg.relabel_in.as_deref().unwrap_or_default();
+    let files = Arc::new(collect_vf_files(input));
+    if files.is_empty() {
+        eprintln!("error: no .vf shards found in relabel input '{input}'");
+        std::process::exit(1);
+    }
+    let out_paths = shard_paths(cfg);
+    for p in &out_paths {
+        if let Some(parent) = Path::new(p).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+    }
+    if !cfg.quiet {
+        println!(
+            "relabel: files={} threads={} nodes={}..{} contested={} tiered={} out={}",
+            files.len(),
+            cfg.threads,
+            cfg.nodes * 3 / 4,
+            cfg.nodes * 5 / 4,
+            cfg.relabel_contested,
+            cfg.tiered,
+            cfg.out
+        );
+    }
+    let start_all = Instant::now();
+    let next_file = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::new();
+    for tid in 0..cfg.threads {
+        let files_t = Arc::clone(&files);
+        let next_file_t = Arc::clone(&next_file);
+        let path = out_paths[tid].clone();
+        let net_t = network.clone();
+        let syzygy_t = syzygy.clone();
+        let cfg_t = cfg.clone();
+        let seed_t = cfg.seed.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        handles.push(thread::spawn(move || -> (u64, u64, u64, u64) {
+            let file = File::create(&path).unwrap_or_else(|e| panic!("cannot create '{path}': {e}"));
+            let mut writer = BufWriter::with_capacity(1 << 20, file);
+            let mut searcher = Searcher::new(cfg_t.hash_mb);
+            searcher.set_network(net_t);
+            searcher.set_syzygy(syzygy_t);
+            searcher.print_info = false;
+            searcher.reuse_tt_between_searches = true;
+            let mut rng = Rng::new(seed_t);
+            let mut games = 0u64;
+            let mut positions = 0u64;
+            let mut relabeled = 0u64;
+            let mut nodes = 0u64;
+            loop {
+                let idx = next_file_t.fetch_add(1, Ordering::Relaxed) as usize;
+                if idx >= files_t.len() {
+                    break;
+                }
+                let mut reader =
+                    BufReader::new(File::open(&files_t[idx]).expect("open relabel input shard"));
+                loop {
+                    let Ok(game) = Game::deserialise_from(&mut reader, Vec::new()) else {
+                        break;
+                    };
+                    let (vb0, _, wdl_packed, _) = game.initial_position.unpack();
+                    let Ok(initial_board) = vb0.to_string().parse::<Board>() else {
+                        continue;
+                    };
+                    let mut vb = vb0;
+                    let mut history: Vec<u64> = Vec::with_capacity(game.moves.len() + 1);
+                    let mut out_moves: Vec<(VMove, i16)> = Vec::with_capacity(game.moves.len());
+                    for (vm, eval) in &game.moves {
+                        let recorded = eval.get();
+                        let Ok(board) = vb.to_string().parse::<Board>() else {
+                            out_moves.push((*vm, recorded));
+                            vb.make_move_simple(*vm);
+                            continue;
+                        };
+                        let tactical = vb.is_tactical(*vm);
+                        let eligible = board_ply(&board) >= cfg_t.min_ply
+                            && (board.occupied().len() as u32) >= cfg_t.min_pieces
+                            && (!cfg_t.filter_check || board.checkers().is_empty())
+                            && (!cfg_t.filter_tactical || !tactical)
+                            && (cfg_t.relabel_contested <= 0
+                                || i32::from(recorded).abs() < cfg_t.relabel_contested);
+                        let new_eval = if eligible {
+                            let lo = (cfg_t.nodes * 3 / 4).max(8);
+                            let hi = (cfg_t.nodes * 5 / 4).max(lo);
+                            let soft = lo + rng.range(hi - lo + 1);
+                            let limits = SearchLimits {
+                                soft_nodes: Some(soft),
+                                nodes: Some(soft.saturating_mul(3)),
+                                score_stop: if cfg_t.tiered { Some(cfg_t.max_eval) } else { None },
+                                ..Default::default()
+                            };
+                            searcher.reset_stop();
+                            let res = searcher.search(&board, &history, &limits);
+                            nodes += res.nodes;
+                            relabeled += 1;
+                            let stm = board.side_to_move();
+                            let white = if stm == Color::Black { -res.score } else { res.score };
+                            white.clamp(-30_000, 30_000) as i16
+                        } else {
+                            recorded
+                        };
+                        out_moves.push((*vm, new_eval));
+                        history.push(board.hash());
+                        vb.make_move_simple(*vm);
+                        positions += 1;
+                    }
+                    let outcome = match WDL::from_packed(wdl_packed) {
+                        WDL::Win => GameOutcome::WhiteWin(WinType::Adjudication),
+                        WDL::Loss => GameOutcome::BlackWin(WinType::Adjudication),
+                        WDL::Draw => GameOutcome::Draw(DrawType::Adjudication),
+                    };
+                    let mut out_game = Game::new(&to_viri_board(&initial_board));
+                    for (mv, ev) in out_moves {
+                        out_game.add_move(mv, ev);
+                    }
+                    out_game.set_outcome(outcome);
+                    out_game
+                        .serialise_into(&mut writer)
+                        .unwrap_or_else(|e| panic!("failed to write relabel shard '{path}': {e}"));
+                    games += 1;
+                }
+            }
+            writer.flush().ok();
+            (games, positions, relabeled, nodes)
+        }));
+    }
+    let mut games = 0u64;
+    let mut positions = 0u64;
+    let mut relabeled = 0u64;
+    let mut nodes = 0u64;
+    for h in handles {
+        match h.join() {
+            Ok((g, p, r, n)) => {
+                games += g;
+                positions += p;
+                relabeled += r;
+                nodes += n;
+            }
+            Err(_) => {
+                eprintln!("a relabel worker panicked");
+                std::process::exit(1);
+            }
+        }
+    }
+    let elapsed_ms = start_all.elapsed().as_millis().max(1) as u64;
+    if !cfg.quiet {
+        println!(
+            "RELABEL games={} positions={} relabeled={} nodes={} time={}ms relabeled/s={} out={}",
+            games,
+            positions,
+            relabeled,
+            nodes,
+            elapsed_ms,
+            relabeled * 1000 / elapsed_ms,
+            cfg.out
+        );
+    }
+}
+
 fn main() {
     let cfg = parse_args();
-    let book = Arc::new(load_book(&cfg.book));
     let network = match &cfg.eval {
         Some(path) => match Network::from_file(path) {
             Ok(n) => Some(n),
@@ -905,6 +1330,12 @@ fn main() {
         None => None,
     };
 
+    if cfg.relabel_in.is_some() {
+        run_relabel(&cfg, network, syzygy);
+        return;
+    }
+    let book = Arc::new(load_book(&cfg.book));
+
     let paths = shard_paths(&cfg);
     for p in &paths {
         if let Some(parent) = Path::new(p).parent() {
@@ -916,7 +1347,7 @@ fn main() {
 
     if !cfg.quiet {
         println!(
-            "datagen: threads={} games={} soft_nodes={}..{} out={} book={} positions={} eval={}",
+            "datagen: threads={} games={} soft_nodes={}..{} out={} book={} positions={} eval={} tiered={} cheap_nodes={} store_trainable={} mirror={} tb_samples={}",
             cfg.threads,
             cfg.games,
             cfg.nodes * 3 / 4,
@@ -924,7 +1355,12 @@ fn main() {
             cfg.out,
             cfg.book,
             book.len(),
-            cfg.eval.as_deref().unwrap_or("handcrafted")
+            cfg.eval.as_deref().unwrap_or("handcrafted"),
+            cfg.tiered,
+            cfg.cheap_nodes,
+            cfg.store_trainable,
+            cfg.mirror_augment,
+            cfg.tb_samples
         );
     }
 
@@ -958,13 +1394,11 @@ fn main() {
                 if game_idx >= cfg_t.games {
                     break;
                 }
-                let (game, mirror, gstats, ghll) =
+                let (games, gstats, ghll) =
                     play_game(&mut searcher, &book_t, &mut rng, &cfg_t);
                 hll.merge(&ghll);
-                game.serialise_into(&mut writer)
-                    .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
-                if let Some(mg) = mirror {
-                    mg.serialise_into(&mut writer)
+                for game in &games {
+                    game.serialise_into(&mut writer)
                         .unwrap_or_else(|e| panic!("failed to write shard '{path}': {e}"));
                 }
                 // Flush completed games so shards stay valid on interruption.
@@ -1110,44 +1544,113 @@ mod tests {
         ] {
             assert_eq!(mirror_fen(&mirror_fen(fen)), fen);
         }
-        // Mirror a full game (without castling) and step through the moved list.
-        let mut board = Board::startpos();
+        // A position without castling rights mirrors from ply 0.
+        let b: Board = "r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1".parse().unwrap();
+        let mut boards = Vec::new();
         let mut moves = Vec::new();
-        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3", "d7d6", "b1c3", "g8f6"] {
-            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
-            moves.push((to_viri_move(&board, mv), 25i16));
-            board.play_unchecked(mv);
+        let mut cur = b.clone();
+        for uci in ["e1e2", "e8e7", "a1a8"] {
+            let mv = cozy_chess::util::parse_uci_move(&cur, uci).unwrap();
+            boards.push(cur.clone());
+            moves.push((to_viri_move(&cur, mv), 25i16));
+            cur.play_unchecked(mv);
         }
-        let mirrored = make_mirrored_game(
-            &Board::startpos(),
-            &moves,
-            GameOutcome::Draw(DrawType::Adjudication),
-        )
-        .expect("non-castling game should be mirrorable");
+        let mut out = Vec::new();
+        let mut stored = 0u64;
+        append_mirrored_games(&boards, &moves, GameOutcome::Draw(DrawType::Adjudication), &mut out, &mut stored);
+        assert_eq!(out.len(), 1);
+        assert_eq!(stored, 3);
         let mut bytes = Vec::new();
-        mirrored.serialise_into(&mut bytes).unwrap();
+        out[0].serialise_into(&mut bytes).unwrap();
         let decoded = Game::deserialise_from(&mut std::io::Cursor::new(&bytes), Vec::new()).unwrap();
         let (mut vb, _, _, _) = decoded.initial_position.unpack();
-        assert_eq!(vb.to_string(), mirror_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
-        assert_eq!(decoded.len(), 10);
+        assert_eq!(vb.to_string(), mirror_fen("r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1"));
+        assert_eq!(decoded.len(), 3);
         for mv in decoded.moves() {
             assert!(vb.legal_moves().contains(&mv), "mirrored move {mv:?} not legal");
             vb.make_move_simple(mv);
         }
-        // Games containing castling are not mirrored.
-        let mut board = Board::startpos();
-        let mut castle_moves = Vec::new();
-        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1"] {
-            let mv = cozy_chess::util::parse_uci_move(&board, uci).unwrap();
-            castle_moves.push((to_viri_move(&board, mv), 25i16));
-            board.play_unchecked(mv);
+
+        // Startpos game: no mirror until both sides lose castling rights.
+        let mut cur = Board::startpos();
+        let mut boards = Vec::new();
+        let mut moves = Vec::new();
+        for uci in [
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3", "d7d6",
+            "b1c3", "g8f6", "e1e2", "e8e7", "a1b1", "a8b8", "h1f1", "h8f8",
+        ] {
+            let mv = cozy_chess::util::parse_uci_move(&cur, uci).unwrap();
+            boards.push(cur.clone());
+            moves.push((to_viri_move(&cur, mv), 25i16));
+            cur.play_unchecked(mv);
         }
-        assert!(make_mirrored_game(
-            &Board::startpos(),
-            &castle_moves,
-            GameOutcome::Draw(DrawType::Adjudication)
-        )
-        .is_none());
+        let mut out = Vec::new();
+        let mut stored = 0u64;
+        append_mirrored_games(&boards, &moves, GameOutcome::Draw(DrawType::Adjudication), &mut out, &mut stored);
+        assert_eq!(out.len(), 1, "expected one mirrored suffix");
+        // Rights are gone after 12...e8e7 (ply 11) -> suffix starts at ply 12.
+        assert_eq!(stored, 4, "expected the last 4 plies to be mirrored");
+        let mut bytes = Vec::new();
+        out[0].serialise_into(&mut bytes).unwrap();
+        let decoded = Game::deserialise_from(&mut std::io::Cursor::new(&bytes), Vec::new()).unwrap();
+        let (mut vb, _, _, _) = decoded.initial_position.unpack();
+        assert_eq!(decoded.len(), 4);
+        for mv in decoded.moves() {
+            assert!(vb.legal_moves().contains(&mv), "mirrored move {mv:?} not legal");
+            vb.make_move_simple(mv);
+        }
+
+        // A game that keeps castling rights forever is not mirrored.
+        let mut cur = Board::startpos();
+        let mut boards = Vec::new();
+        let mut moves = Vec::new();
+        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "d2d3", "d7d6"] {
+            let mv = cozy_chess::util::parse_uci_move(&cur, uci).unwrap();
+            boards.push(cur.clone());
+            moves.push((to_viri_move(&cur, mv), 25i16));
+            cur.play_unchecked(mv);
+        }
+        let mut out = Vec::new();
+        let mut stored = 0u64;
+        append_mirrored_games(&boards, &moves, GameOutcome::Draw(DrawType::Adjudication), &mut out, &mut stored);
+        assert!(out.is_empty());
+        assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn label_filter_matches_training_conditions() {
+        let mut cfg = Config::default();
+        cfg.store_trainable = true;
+        // Startpos ply 0 is filtered by min_ply.
+        let b = Board::startpos();
+        let mv = cozy_chess::util::parse_uci_move(&b, "e2e4").unwrap();
+        assert!(!label_kept(&cfg, &b, mv, 20));
+        // A quiet position past min_ply is kept; a capture or high eval is not.
+        let b: Board = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 12".parse().unwrap();
+        let quiet = cozy_chess::util::parse_uci_move(&b, "e1e2").unwrap();
+        assert!(label_kept(&cfg, &b, quiet, 20));
+        assert!(!label_kept(&cfg, &b, quiet, 1200));
+        let capture = cozy_chess::util::parse_uci_move(&b, "a1a8").unwrap();
+        assert!(!label_kept(&cfg, &b, capture, 20));
+    }
+
+    #[test]
+    fn tb_sample_labels_are_exact_signum_scaled() {
+        let Ok(dir) = std::env::var("SYZYGY_PATH") else { return; };
+        let Ok(sy) = engine::syzygy::Syzygy::load(&dir) else { return; };
+        let mut s = Searcher::new(4);
+        s.set_syzygy(Some(sy));
+        let start: Board = "8/8/8/8/8/8/7k/KQ6 w - - 0 1".parse().unwrap();
+        let mut rng = Rng::new(7);
+        let games = make_tb_sample_games(&s, &start, &mut rng, 6, 900);
+        assert!(!games.is_empty());
+        for g in &games {
+            assert!(!g.is_empty() && g.len() <= 6);
+            for (_, ev) in &g.moves {
+                let v = ev.get();
+                assert!(v == 0 || v == 900 || v == -900, "unexpected TB label {v}");
+            }
+        }
     }
 
     #[test]

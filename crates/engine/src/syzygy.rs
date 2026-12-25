@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cozy_chess::{Board, Piece};
 use shakmaty::fen::Fen;
 use shakmaty::{CastlingMode, Chess};
-use shakmaty_syzygy::Tablebase;
+use shakmaty_syzygy::{Tablebase, Wdl};
 
 /// Score returned for a tablebase-proven win (below mate scores, above normal evals).
 pub const TB_WIN: i32 = 25_000;
@@ -54,6 +54,40 @@ impl Syzygy {
         let pos = board_to_chess(board)?;
         match self.tables.probe_wdl(&pos) {
             Ok(wdl) => Some(wdl.signum()),
+            Err(_) => None,
+        }
+    }
+
+    /// DTZ-aware tablebase score for the side to move, in centipawn-like
+    /// units: winning positions return `TB_WIN - dtz` (so the search prefers
+    /// faster zeroing), losing positions `-(TB_WIN - |dtz|)`, and draws or
+    /// positions cursed/blessed by the 50-move rule (taking the halfmove clock
+    /// into account) return `0`. Falls back to the WDL signum when DTZ probing
+    /// is unavailable. Returns `None` outside 3..=5 pieces.
+    pub fn probe_score(&self, board: &Board) -> Option<i32> {
+        let pieces = board.occupied().len() as usize;
+        if pieces < 3 || pieces > self.max_pieces {
+            return None;
+        }
+        let pos = board_to_chess(board)?;
+        if let Ok(dtz) = self.tables.probe_dtz(&pos) {
+            let dtz_val = dtz.ignore_rounding();
+            let adjusted = Wdl::from_dtz(
+                dtz_val.add_plies_saturating(u32::from(board.halfmove_clock())),
+            );
+            let dist = dtz_val.0.abs().min(100);
+            return Some(match adjusted {
+                Wdl::Win => TB_WIN - dist,
+                Wdl::Loss => -(TB_WIN - dist),
+                _ => 0,
+            });
+        }
+        match self.tables.probe_wdl(&pos) {
+            Ok(wdl) => Some(match wdl.signum() {
+                1 => TB_WIN,
+                -1 => -TB_WIN,
+                _ => 0,
+            }),
             Err(_) => None,
         }
     }
@@ -109,5 +143,29 @@ mod tests {
         // 6+ pieces are out of range.
         let big: Board = Board::startpos();
         assert_eq!(sy.probe_wdl_signum(&big), None);
+    }
+
+    #[test]
+    fn probe_score_uses_dtz_and_halfmove_clock() {
+        let Ok(dir) = std::env::var("SYZYGY_PATH") else { return; };
+        let Ok(sy) = Syzygy::load(&dir) else { return; };
+        let win: Board = "8/8/8/8/8/8/7k/KQ6 w - - 0 1".parse().unwrap();
+        let s = sy.probe_score(&win).expect("win probed");
+        assert!(s > 0 && s <= TB_WIN, "win score {s} out of range");
+        assert!(s < TB_WIN, "DTZ win score should be below TB_WIN: {s}");
+        let loss: Board = "8/8/8/8/8/8/7k/KQ6 b - - 0 1".parse().unwrap();
+        let l = sy.probe_score(&loss).expect("loss probed");
+        assert!(l < 0 && l >= -TB_WIN, "loss score {l} out of range");
+        let draw: Board = "8/8/8/8/8/8/7k/KB6 w - - 0 1".parse().unwrap();
+        assert_eq!(sy.probe_score(&draw), Some(0));
+        // With the halfmove clock at 99, a win needing more than one ply to
+        // zero is cursed by the 50-move rule and scores as a draw.
+        let mut near50 = win.clone();
+        near50.set_halfmove_clock(99);
+        assert_eq!(sy.probe_score(&near50), Some(0));
+        // 2-piece and 6+ piece positions are out of range.
+        let kk: Board = "8/8/8/8/8/8/7k/K7 w - - 0 1".parse().unwrap();
+        assert_eq!(sy.probe_score(&kk), None);
+        assert_eq!(sy.probe_score(&Board::startpos()), None);
     }
 }
