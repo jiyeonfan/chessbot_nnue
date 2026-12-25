@@ -589,9 +589,14 @@ made games too short/decisive and was replaced.
   `SUPERBATCHES < 8`).
 - `--smart-skip true` (soft piece-count spline + early-ply acceptance ramp +
   `--decided-accept 0.3`, using `ViriFilter::Custom`) scored
-  **−203.53 ± 18.12 Elo** vs `max_eval=1000` (1,600 games) — the aggressive
-  early-position subsampling starves the training distribution at our scale.
-  Not adopted (opt-in flag remains, default off).
+  **−203.53 ± 18.12 Elo** vs `max_eval=1000` (1,600 games). **Correction
+  (later):** bullet's `ViriFilter::Custom` expects `true` = keep (it negates
+  the callback before viriformat's `should_filter`), while `smart_skip_filter`
+  (and the new `aux_filter`) returned `true` = skip — so the old `--smart-skip`
+  run was inverted (it kept the early/decided positions and dropped the quiet
+  ones), which explains the huge loss. Fixed with a `smart_skip_keep` adapter
+  (and `aux_filter` returns keep semantics); the old number is invalid for the
+  intended filter and smart-skip remains opt-in/untested after the fix.
 - `--save-rate N` is a trainer option; `HARNESS_SWA` / `HARNESS_SWA_LAST`
   control the harness averaging.
 
@@ -717,3 +722,160 @@ made games too short/decisive and was replaced.
   - The plain control itself scored −32.23 ± 20.81 Elo vs the incumbent on
     this replay window (seed/window noise), so the same-data threat-vs-plain
     comparison is the meaningful one. Kept opt-in, not adopted.
+
+### DTZ tablebase scoring
+
+- `Syzygy::probe_score(board)` probes DTZ and converts with
+  `Wdl::from_dtz(dtz + halfmove_clock)`: winning positions score
+  `TB_WIN - |dtz|` (so the search prefers faster zeroing), losing positions
+  `-(TB_WIN - |dtz|)`, draws and 50-move-cursed/blessed positions score `0`.
+  Falls back to the old WDL `TB_WIN - ply` scoring if DTZ is unavailable.
+- UCI option `SyzygyDtz` (default true) toggles DTZ vs WDL-only scoring for A/B
+  SPRT testing.
+
+### Datagen efficiency and data quality
+
+- Training-filter pass rate measured on the old 192-shard replay window
+  (18.32M positions) with `trainer/examples/filter_stats.rs`: **56.6% pass**;
+  rejected: 20.4% `|eval| >= 1000`, 16.7% tactical, 4.9% in check, 1.4%
+  `ply < 16`, 0.1% `pieces < 4`. 43% of old datagen search CPU produced
+  labels the trainer discarded.
+- **Tiered search** (`datagen --tiered --cheap-nodes 1500`): positions whose
+  labels the filter discards (ply < min-ply, in check, low material) get the
+  cheap budget; quiet trainable positions get the deep `--nodes` budget.
+- **Score stop**: `SearchLimits.score_stop` soft-stops iterative deepening
+  after depth >= 4 once `|score| >= max_eval` (used by tiered datagen and
+  relabeling) so decided labels do not consume the full deep budget.
+- **Relabel mode**: `datagen --relabel-in DIR --out DIR --nodes N
+  [--relabel-contested CP]` deep-searches trainable positions in existing
+  shards (parallel over files, TT reused within a game) and writes updated
+  evals; supports two-pass "cheap play, deep relabel" workflows.
+- **Filter-aware storage** (`--store-trainable`): only positions passing the
+  training filter are written. Games are split into maximal contiguous runs,
+  each stored as a `Game` whose initial position keeps the original
+  ply/fullmove, so the loader reconstructs boards exactly and ~99.9% of stored
+  positions pass the filter. Same bytes hold ~1.8x more trainable positions.
+- **Suffix mirroring**: mirroring now starts at the first position where
+  neither side has castling rights (standard castling requires the king on the
+  e-file), so nearly every game contributes mirrored suffix positions (plus
+  full mirrors when castling rights are already gone, e.g. many UHO openings).
+- **Opening diversity**: `data/UHO_Lichess_4852_v1.epd` (extracted from the
+  zip; 2.63M lines) is loaded for datagen when present
+  (`HARNESS_DATAGEN_BOOK`), while SPRT keeps `data/book.epd`. Note:
+  `data/book.epd` was already byte-identical to the UHO Lichess 4852 book, so
+  opening diversity was effectively already in use; this item is plumbing.
+- **Exact TB samples** (`--tb-samples N --tb-label-cp 900`): when a game ends
+  in <=5-piece range, an N-ply random-move sample game is appended with each
+  position labeled by its exact Syzygy WDL signum times 900 (draws 0), no
+  search cost; mirrored suffix included.
+- Harness defaults updated: 24,000 games, 576 shards / 1024 MB window, UHO
+  datagen book, tiered search, trainable-only storage, 4-ply TB samples,
+  suffix mirror, warm start `auto`; the scale log now reports the configured
+  `$HIDDEN` (was hardcoded 128).
+
+### Training / architecture options
+
+- `--entry-weight-contested F --entry-weight-sigma CP`: bullet
+  `datapoint_weight_function` weighting `1 + F * exp(-(score/sigma)^2)`
+  (emphasizes contested positions).
+- `--aux-frac F`: custom filter that deterministically keeps fraction F of
+  positions the builtin filter would drop for tactical/check/high-eval
+  reasons (hash-based sampling).
+- `--hidden 512`: `NetworkPlainHuge` (789,568-byte export), `AccumulatorHuge`,
+  huge accumulator stack and AVX2/scalar parity; `swa.py` supports the layout.
+- `--compact-threats true`: compact 3,840-input threat block (attacked piece
+  type x square x color x attacker type) via `Chess768CompactThreats` /
+  `NetworkCompactThreats` (1,180,480-byte export), parity + accumulator tests
+  and SWA support.
+- **Learned move-ordering policy**: `engine::policy::Policy` (linear model,
+  29,440 weights over piece/from/to, from/to, piece/to, piece/from features,
+  magic `CBOTPOL1`), trained by `policy_trainer` from the recorded best moves
+  of `.vf` games (pairwise logistic loss). Loaded via UCI `PolicyFile` /
+  `POLICY_FILE` (harness `HARNESS_POLICY=1` exports `nets/policy.bin`); the
+  engine adds its bonus (clamped to +/-50k) to non-killer/counter/TT quiet
+  moves. Full replay training: 18.2M sampled positions, 6,494 nonzero weights;
+  bench depth-12 nodes 2.67M -> 2.09M (-22%).
+- **Search tuning knobs**: environment variables (`SEARCH_RFP_MARGIN`,
+  `SEARCH_RFP_DEPTH`, `SEARCH_FUT_MARGIN`, `SEARCH_FUT_BASE`,
+  `SEARCH_FUT_DEPTH`, `SEARCH_NMP_BASE`, `SEARCH_NMP_DIV`,
+  `SEARCH_NMP_MIN_DEPTH`, `SEARCH_LMR_A`, `SEARCH_LMR_B`,
+  `SEARCH_LMP1/2/3`, `SEARCH_ASP_DELTA`, `SEARCH_DELTA_MARGIN`) allowing
+  SPRT/SPSA tuning without recompiling; defaults reproduce the old constants.
+
+### Experiments: datagen CPU allocation, data quality, trainer options, search tuning
+
+**Methodology note.** Initial single-generation trainings (16 superbatches on
+one fresh 16k-game dataset alone, ~1.5M positions, 16-32 epochs) had ~13x
+fewer training samples than the harness recipe (the 192-shard replay window
+holds ~10.4M trainable positions and the trainer auto-batches-per-superbatch
+gives ~2 passes/superbatch, ~330M samples over 16 superbatches). Those nets
+were badly undertrained (-200 Elo vs incumbent) and are not used for
+conclusions. All results below use the harness-realistic protocol: replay
+window + new generation dataset, 16 superbatches, auto batches/superbatch,
+SWA of the last 2 checkpoints. Screening matches are 1,000 games at 5,000
+nodes on `data/book.epd` unless noted; vs-incumbent matches are 1,600 games
+(CI ~+/-19 Elo for 1,000 games, ~+/-15 Elo for 1,600).
+
+Datasets (12 threads, incumbent eval, `data/book.epd` = UHO Lichess 4852):
+
+| set | games | search | stored positions | nodes | time |
+|---|---|---|---|---|---|
+| D0 old-style control | 16,000 | uniform 6,500 | 1,450,037 (55.5% pass -> 804,895 trainable) | 17.83B | 859 s |
+| D1 free wins (suffix mirror + store-trainable + 4-ply TB samples) | 16,000 | uniform 6,500 | 1,475,760 (99.9% pass) | 17.85B | 802 s |
+| D2 deep, half quantity | 8,000 | uniform 13,000 | 737,385 | 17.69B | 816 s |
+| D3 tiered (cheap 2,000 / deep 13,000, score-stop) | 16,000 | tiered | 1,468,897 | 25.90B | 1,111 s |
+
+D1 composition: 804,895 original trainable positions + ~656,600 mirrored
+suffix duplicates (~44%) + 12,586 TB-sample positions (0.85%, <=5 pieces).
+`data/book.epd` was already byte-identical to the UHO Lichess 4852 book.
+
+Results (positive = first option stronger):
+
+- **Free data-quality wins (D1 vs D0)**: c1 vs c0 **-39.78 +/- 18.51**;
+  removing <=5-piece TB samples (`--min-pieces 6`) gained **+26.81 +/- 18.94**
+  vs c1 and was +7.99 +/- 19.10 vs c0 -> TB samples likely hurt (0.85% of data
+  with +/-900 extreme labels). Default `HARNESS_TB_SAMPLES=0`; mirroring stays
+  on (earlier isolated tests: +24.6 +/- 15.1 and single-generation +36.6 +/- 19.7).
+- **Depth vs quantity at equal datagen nodes (D2 vs D1)**: **+6.25 +/- 18.56**
+  (neutral; deeper labels on half the positions are not better).
+- **Tiered budget (D3 vs D1)**: **+22.27 +/- 18.64** (D3 used 45% more nodes
+  because iteration completion overshoots around deep searches); combined with
+  the other winning knobs it produced the best candidate.
+- **Aux tactical/high-eval subset (`--aux-frac 0.1`)**: **+33.81 +/- 19.39**.
+- **Priority entry weighting (`--entry-weight-contested 1.0`)**: **+31.70 +/- 19.30**.
+- **2x passes/superbatch (`--passes-per-superbatch 2.0`)**: **+32.41 +/- 18.34**
+  vs c1; **+31.57 +/- 14.82 vs incumbent** (c1pass2).
+- **Warm start (`--init-from checkpoints/g57-16`)**: +22.62 +/- 18.93 vs c1;
+  **+24.36 +/- 14.58 vs incumbent** (c1warm). Harness `INIT_FROM=auto` falls
+  back to the newest size-matching `checkpoints/g*` checkpoint.
+- **WDL retest (`--wdl 0.05`)**: +14.60 +/- 18.73 vs c1 (not significant;
+  stays opt-in, default 0).
+- **H=512 vs H=256**: -2.78 +/- 19.62 (neutral at this data scale; opt-in).
+- **H=128 vs H=256**: +10.77 +/- 18.52 (within noise).
+- **Compact threats (768+3,840 inputs) vs plain H=128**: **-60.00 +/- 19.60**
+  (negative, like FullThreats; opt-in).
+- **Combined best knobs** (aux 0.1 + weight 1.0 + 2x passes + warm start):
+  - on D1: cbest_d1 **-19.78 +/- 14.61 vs incumbent** (-21.92 +/- 18.63 vs
+    c1pass2) — TB samples appear to poison the aux/weight combination.
+  - on D3: **cbest_d3 +43.22 +/- 15.30 vs incumbent** (1,600 games) and
+    +44.72 +/- 18.03 vs cbest_d1 — best candidate; adopted as the harness
+    default recipe (16k games, tiered deep 13k / cheap 2k, suffix mirror,
+    store-trainable, TB samples off, aux 0.1, weight 1.0, passes 2.0, warm
+    start auto, H=256, policy on).
+- **Learned move-ordering policy**: **+18.47 +/- 13.94** (1,600 games, same
+  incumbent net, policy on vs off); bench depth-12 nodes 2.67M -> 2.09M.
+  Enabled by default when `nets/policy.bin` exists (`HARNESS_POLICY=1`).
+- **DTZ tablebase scoring**: **+55.00 +/- 5.17** (2,000 games, DTZ vs WDL-only,
+  same net, Syzygy active). Default on (`SyzygyDtz=true`).
+- **Search tuning** (env-overridden engine vs default, incumbent net, 5,000
+  nodes; 800 games unless noted): lmr_b18 +0.43 +/- 19.41; lmr_b28 -7.82 +/-
+  19.24; rfp90 +22.18 +/- 20.93; rfp150 -3.91 +/- 18.92; fut90 +4.34 +/- 18.31;
+  fut150 +15.65 +/- 17.39; nmp1 -21.31 +/- 20.08; lmp_hi (6/10/16) +52.51 +/-
+  20.33; lmp_lo (3/5/9) -73.16 +/- 19.82; delta150 +2.17 +/- 18.80.
+  Confirmations: lmp_hi **+47.55 +/- 13.15** (2,000 games); lmp_hi2 (8/13/20)
+  +52.51 +/- 17.18 (1,000); lmp_hi+rfp90 +66.46 +/- 18.37 (1,000);
+  lmp_hi+fut150 +57.86 +/- 18.76 (1,000); lmp+rfp90+fut150 +64.80 +/- 14.46
+  (1,600); **lmp2+rfp90 (8/13/20, RFP 90) +71.12 +/- 14.81** (1,600);
+  lmp2+rfp90+fut150 +51.85 +/- 14.77 (1,600, worse than without futility).
+  Adopted as search defaults: `lmp1/2/3 = 8/13/20`, `rfp_margin = 90`
+  (futility margins unchanged).

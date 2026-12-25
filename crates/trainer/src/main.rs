@@ -112,6 +112,7 @@ fn usage() {
            --out PATH              exported quantised network (default nets/candidate.bin)\n\
            --superbatches N        number of superbatches (default 16)\n\
            --batches-per-superbatch N  default: auto (~1 pass over data per superbatch)\n\
+           --passes-per-superbatch F   multiplier on the auto batches-per-superbatch (~passes over data per superbatch) (default 1.0)\n\
            --batch-size N          default 16384\n\
            --lr F                  initial learning rate (default 0.001)\n\
            --wdl F                 WDL blend lambda (default 0.0)\n\
@@ -272,14 +273,16 @@ struct AuxFilterCfg {
 static AUX_FILTER_CFG: std::sync::OnceLock<AuxFilterCfg> = std::sync::OnceLock::new();
 
 fn aux_filter(board: &VBoard, mv: VMove, eval: i16, _wdl: f32) -> bool {
+    // NOTE: bullet's `ViriFilter::Custom` expects `true` = keep (it negates
+    // the callback before passing it to viriformat's `should_filter`).
     let cfg = AUX_FILTER_CFG.get().unwrap();
     let ply = board.ply();
     if ply < cfg.min_ply as usize {
-        return true;
+        return false;
     }
     let pieces = board.pieces.occupied().count();
     if pieces < cfg.min_pieces {
-        return true;
+        return false;
     }
     let base = board.pieces.occupied().inner()
         ^ ((eval as u16 as u64) << 32)
@@ -291,18 +294,24 @@ fn aux_filter(board: &VBoard, mv: VMove, eval: i16, _wdl: f32) -> bool {
     let keep = |bits: u64| ((bits & 0xFFFF) as f64 / 65_536.0) < f64::from(cfg.aux_frac);
     let abs_eval = i32::from(eval).unsigned_abs();
     if abs_eval >= cfg.max_eval {
-        return !keep(h);
+        return keep(h);
     }
     if cfg.filter_tactical && board.is_tactical(mv) {
-        return !keep(h >> 16);
+        return keep(h >> 16);
     }
     if cfg.filter_check && board.in_check() {
-        return !keep(h >> 32);
+        return keep(h >> 32);
     }
     if cfg.random_skip > 0.0 && ((h >> 48) & 0xFFFF) as f64 / 65_536.0 < f64::from(cfg.random_skip) {
-        return true;
+        return false;
     }
-    false
+    true
+}
+
+/// Adapter for bullet's `ViriFilter::Custom` (expects `true` = keep):
+/// `smart_skip_filter` returns `true` = skip.
+fn smart_skip_keep(board: &VBoard, mv: VMove, eval: i16, wdl: f32) -> bool {
+    !smart_skip_filter(board, mv, eval, wdl)
 }
 
 /// Priority entry weights (`--entry-weight-contested`): positions near equal
@@ -323,6 +332,7 @@ struct TrainArgs {
     out: String,
     superbatches: usize,
     batches_per_superbatch: Option<usize>,
+    passes_per_sb: f32,
     batch_size: usize,
     lr: f32,
     wdl: f32,
@@ -361,6 +371,7 @@ impl Default for TrainArgs {
             out: "nets/candidate.bin".to_string(),
             superbatches: 16,
             batches_per_superbatch: None,
+            passes_per_sb: 1.0,
             batch_size: 16_384,
             lr: 0.001,
             wdl: 0.0,
@@ -415,6 +426,9 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--out" => cfg.out = next(),
             "--superbatches" => cfg.superbatches = next().parse().unwrap_or(16).max(1),
             "--batches-per-superbatch" => cfg.batches_per_superbatch = next().parse().ok(),
+            "--passes-per-superbatch" => {
+                cfg.passes_per_sb = next().parse::<f32>().unwrap_or(1.0).max(0.01)
+            }
             "--batch-size" => cfg.batch_size = next().parse().unwrap_or(16384).max(1),
             "--lr" => cfg.lr = next().parse().unwrap_or(0.001),
             "--wdl" => cfg.wdl = next().parse().unwrap_or(0.0),
@@ -560,18 +574,21 @@ fn run_train(args: &[String]) {
     // Default to roughly one pass over the recorded positions per superbatch.
     // (An earlier floor of 64 batches repeated a small replay window 10-15x
     // per superbatch, which overfit the network and made its eval noisy.)
-    let bps = cfg
-        .batches_per_superbatch
-        .unwrap_or_else(|| (est_positions as usize / cfg.batch_size).max(1));
+    let bps = cfg.batches_per_superbatch.unwrap_or_else(|| {
+        ((est_positions as f64 * f64::from(cfg.passes_per_sb) / cfg.batch_size as f64).round()
+            as usize)
+            .max(1)
+    });
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} qat={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} aux_frac={} weight_contested={} loss={:?} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} passes_per_sb={} superbatches={} hidden={} qat={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} aux_frac={} weight_contested={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
         cfg.batch_size,
         bps,
+        cfg.passes_per_sb,
         end_superbatch,
         cfg.hidden,
         cfg.qat,
@@ -624,7 +641,7 @@ fn run_train(args: &[String]) {
             decided_accept: cfg.decided_accept,
             salt: 0x5EED_1234_ABCD_0001,
         });
-        ViriFilter::Custom(smart_skip_filter)
+        ViriFilter::Custom(smart_skip_keep)
     } else if cfg.aux_frac > 0.0 {
         let _ = AUX_FILTER_CFG.set(AuxFilterCfg {
             min_ply: cfg.min_ply,

@@ -11,6 +11,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = args.first().expect("data path");
     let max_eval: i32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let min_pieces: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
 
     let mut files = Vec::new();
     let p = std::path::Path::new(path);
@@ -49,7 +50,7 @@ fn main() {
                 } else if eval.abs() >= max_eval {
                     rej_eval += 1;
                     true
-                } else if board.n_men() < 4 {
+                } else if u32::from(board.n_men()) < min_pieces {
                     rej_pieces += 1;
                     true
                 } else if board.is_tactical(mv) {

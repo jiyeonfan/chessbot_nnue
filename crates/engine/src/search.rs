@@ -2103,7 +2103,7 @@ pub struct TuneParams {
 impl Default for TuneParams {
     fn default() -> Self {
         Self {
-            rfp_margin: 120,
+            rfp_margin: 90,
             rfp_max_depth: 5,
             fut_margin: 120,
             fut_base: 60,
@@ -2113,9 +2113,9 @@ impl Default for TuneParams {
             nmp_min_depth: 3,
             lmr_a: 0.75,
             lmr_b: 2.25,
-            lmp1: 4,
-            lmp2: 7,
-            lmp3: 12,
+            lmp1: 8,
+            lmp2: 13,
+            lmp3: 20,
             asp_delta: 30,
             delta_margin: 120,
         }

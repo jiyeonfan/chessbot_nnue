@@ -18,7 +18,7 @@ if [ -z "${SYZYGY_PATH:-}" ] && [ -s "$ROOT/third_party/syzygy/KQvK.rtbw" ] && [
 fi
 # Optional learned move-ordering policy for the engines: explicit path or
 # opt-in HARNESS_POLICY=1 with nets/policy.bin.
-if [ -z "${POLICY_FILE:-}" ] && [ "${HARNESS_POLICY:-0}" = "1" ] && [ -s "$ROOT/nets/policy.bin" ]; then
+if [ -z "${POLICY_FILE:-}" ] && [ "${HARNESS_POLICY:-1}" = "1" ] && [ -s "$ROOT/nets/policy.bin" ]; then
   export POLICY_FILE="$ROOT/nets/policy.bin"
 fi
 
@@ -53,8 +53,8 @@ GEN="${HARNESS_GEN:-$NEXT_GEN}"
 # ---- Tunables --------------------------------------------------------------
 SEED="${HARNESS_SEED:-$((1000 + GEN))}"
 DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-12}"
-DATAGEN_GAMES="${HARNESS_GAMES:-24000}"
-DATAGEN_NODES="${HARNESS_NODES:-6500}"
+DATAGEN_GAMES="${HARNESS_GAMES:-16000}"
+DATAGEN_NODES="${HARNESS_NODES:-13000}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
 WIN_STREAK="${HARNESS_WIN_STREAK:-6}"
 OPENING_RANDOM_MOVES="${HARNESS_OPENING_RANDOM_MOVES:-8}"
@@ -65,11 +65,11 @@ MIRROR="${HARNESS_MIRROR:-1}"
 # Tiered search: cheap search for positions whose labels the training filter
 # discards, deep (--nodes) search with score-stop for trainable positions.
 TIERED="${HARNESS_TIERED:-1}"
-CHEAP_NODES="${HARNESS_CHEAP_NODES:-1500}"
+CHEAP_NODES="${HARNESS_CHEAP_NODES:-2000}"
 # Write only positions passing the training filter (splits games into runs).
 STORE_TRAINABLE="${HARNESS_STORE_TRAINABLE:-1}"
 # Append N-ply Syzygy-labeled sample games at <=5-piece game end.
-TB_SAMPLES="${HARNESS_TB_SAMPLES:-4}"
+TB_SAMPLES="${HARNESS_TB_SAMPLES:-0}"
 TB_LABEL_CP="${HARNESS_TB_LABEL_CP:-900}"
 # Datagen opening book: UHO Lichess 4852 EPD when present (diverse openings),
 # else the SPRT book.
@@ -81,9 +81,9 @@ if [ -z "$DATAGEN_BOOK" ]; then
     DATAGEN_BOOK="$BOOK"
   fi
 fi
-# With 12 datagen threads, each 24,000-game generation writes 12 shards
-# (~1.36M trainable positions with --store-trainable); 576 shards keeps ~48
-# generations (~65M trainable positions) under the 1 GB byte cap.
+# With 12 datagen threads, each 16,000-game generation writes 12 shards
+# (~1.45M trainable positions with --store-trainable); 576 shards keeps ~48
+# generations (~70M trainable positions) under the 1 GB byte cap.
 MAX_SHARDS="${HARNESS_MAX_SHARDS:-576}"
 MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-1024}"
 HIDDEN_SIZE=128
@@ -93,6 +93,10 @@ TRAIN_BUFFER_MB="${HARNESS_TRAIN_BUFFER_MB:-256}"
 TRAIN_BATCH_SIZE="${HARNESS_BATCH_SIZE:-16384}"
 SUPERBATCHES="${HARNESS_SUPERBATCHES:-16}"
 BATCHES_PER_SB="${HARNESS_BATCHES_PER_SB:-}"
+# Multiplier on the auto batches-per-superbatch. Filter-aware storage removes
+# the ~44% filtered positions the old byte heuristic counted, which halved the
+# effective training epochs; 2.0 restores the old ~2 passes/superbatch.
+PASSES_PER_SB="${HARNESS_PASSES_PER_SB:-2.0}"
 MIN_PLY="${HARNESS_MIN_PLY:-16}"
 LR="${HARNESS_LR:-0.001}"
 # Pure eval distillation (the self-play shards already store search eval);
@@ -117,8 +121,8 @@ if [ "$INPUT_BUCKETS" = "1" ]; then
   OUTPUT_BUCKETS=8
 fi
 # Auxiliary subset filter and priority entry weighting (trainer options).
-AUX_FRAC="${HARNESS_AUX_FRAC:-0.0}"
-WEIGHT_CONTESTED="${HARNESS_WEIGHT_CONTESTED:-0.0}"
+AUX_FRAC="${HARNESS_AUX_FRAC:-0.1}"
+WEIGHT_CONTESTED="${HARNESS_WEIGHT_CONTESTED:-1.0}"
 WEIGHT_SIGMA="${HARNESS_WEIGHT_SIGMA:-150}"
 # Warm start: "auto" (default) uses checkpoints/incumbent when its exported net
 # matches the candidate architecture, else trains from scratch; empty disables.
@@ -143,20 +147,26 @@ SWA_SAVE_RATE=4
 
 if [ "$INIT_FROM" = "auto" ]; then
   INIT_FROM=""
-  if [ -f "$CHECKPOINT_DIR/incumbent/quantised.bin" ]; then
-    inc_size=$(stat -c %s "$CHECKPOINT_DIR/incumbent/quantised.bin")
-    want_size=""
-    if [ "$THREATS" = "1" ]; then
-      if [ "$HIDDEN" = "256" ]; then want_size=31016512; else want_size=15508288; fi
-    elif [ "$COMPACT_THREATS" = "1" ]; then want_size=1180480
-    elif [ "$INPUT_BUCKETS" = "1" ]; then want_size=1970496
-    elif [ "$OUTPUT_BUCKETS" = "8" ]; then want_size=201024
-    elif [ "$HIDDEN" = "512" ]; then want_size=789568
-    elif [ "$HIDDEN" = "256" ]; then want_size=394816
-    else want_size=197440; fi
-    if [ "$inc_size" = "$want_size" ]; then
-      INIT_FROM="$CHECKPOINT_DIR/incumbent"
-    fi
+  want_size=""
+  if [ "$THREATS" = "1" ]; then
+    if [ "$HIDDEN" = "256" ]; then want_size=31016512; else want_size=15508288; fi
+  elif [ "$COMPACT_THREATS" = "1" ]; then want_size=1180480
+  elif [ "$INPUT_BUCKETS" = "1" ]; then want_size=1970496
+  elif [ "$OUTPUT_BUCKETS" = "8" ]; then want_size=201024
+  elif [ "$HIDDEN" = "512" ]; then want_size=789568
+  elif [ "$HIDDEN" = "256" ]; then want_size=394816
+  else want_size=197440; fi
+  if [ -f "$CHECKPOINT_DIR/incumbent/quantised.bin" ] \
+    && [ "$(stat -c %s "$CHECKPOINT_DIR/incumbent/quantised.bin")" = "$want_size" ]; then
+    INIT_FROM="$CHECKPOINT_DIR/incumbent"
+  else
+    # Fallback: newest checkpoint whose exported net matches the candidate size.
+    while IFS= read -r q; do
+      if [ "$(stat -c %s "$q")" = "$want_size" ]; then
+        INIT_FROM="$(dirname "$q")"
+        break
+      fi
+    done < <(ls -1t "$CHECKPOINT_DIR"/g*-*/quantised.bin 2>/dev/null)
   fi
 fi
 
@@ -289,11 +299,12 @@ if [ "$SWA" = "1" ] && [ "$INPUT_BUCKETS" != "1" ] && [ "$OUTPUT_BUCKETS" = "1" 
   swa_active=1
   train_extra+=(--save-rate "$SWA_SAVE_RATE")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT threats=$THREATS compact_threats=$COMPACT_THREATS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP aux_frac=$AUX_FRAC weight_contested=$WEIGHT_CONTESTED loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
+log "train: superbatches=$SUPERBATCHES passes_per_sb=$PASSES_PER_SB batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT threats=$THREATS compact_threats=$COMPACT_THREATS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP aux_frac=$AUX_FRAC weight_contested=$WEIGHT_CONTESTED loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
   --superbatches "$SUPERBATCHES" \
+  --passes-per-superbatch "$PASSES_PER_SB" \
   --batch-size "$TRAIN_BATCH_SIZE" \
   --threads "$TRAIN_THREADS" \
   --buffer-mb "$TRAIN_BUFFER_MB" \

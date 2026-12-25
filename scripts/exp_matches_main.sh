@@ -45,14 +45,4 @@ m compact_vs_p128 500 6110 nets/exp-compact.bin nets/exp-plain128.bin
 m p128_vs_e1 500 6111 nets/exp-plain128.bin nets/exp-e1.bin
 m h512_vs_e1 500 6112 nets/exp-h512.bin nets/exp-e1.bin
 
-# --- Learned move-ordering policy: incumbent net with vs without policy ---
-fc policy_vs_nopolicy 800 6201 \
-  -engine cmd="$ROOT/target/release/engine" name=policy option.Hash=32 option.EvalFile="$ROOT/nets/incumbent.bin" option.PolicyFile="$ROOT/nets/policy.bin" \
-  -engine cmd="$ROOT/target/release/engine" name=base option.Hash=32 option.EvalFile="$ROOT/nets/incumbent.bin"
-
-# --- DTZ tablebase scoring: default (DTZ) vs WDL-only ---
-fc dtz_vs_wdl 1000 6202 \
-  -engine cmd="$ROOT/target/release/engine" name=dtz option.Hash=32 option.EvalFile="$ROOT/nets/incumbent.bin" \
-  -engine cmd="$ROOT/target/release/engine" name=wdl option.Hash=32 option.EvalFile="$ROOT/nets/incumbent.bin" option.SyzygyDtz=false
-
 echo "EXP_MATCHES_MAIN_DONE"
