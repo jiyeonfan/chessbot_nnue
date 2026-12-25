@@ -26,6 +26,8 @@ use crate::threats;
 pub const HIDDEN_SIZE: usize = 128;
 /// Hidden width of the optional wider plain network.
 pub const HIDDEN_SIZE_LARGE: usize = 256;
+/// Hidden width of the optional 512-wide plain network.
+pub const HIDDEN_SIZE_HUGE: usize = 512;
 pub const SCALE: i32 = 400;
 pub const QA: i16 = 255;
 pub const QB: i16 = 64;
@@ -117,6 +119,35 @@ impl Default for AccumulatorLarge {
     }
 }
 
+/// 512-wide accumulator for the optional huge plain network.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct AccumulatorHuge {
+    pub vals: [i16; HIDDEN_SIZE_HUGE],
+}
+
+impl AccumulatorHuge {
+    #[inline(always)]
+    pub fn add_row(&mut self, row: &[i16; HIDDEN_SIZE_HUGE]) {
+        for (dst, src) in self.vals.iter_mut().zip(row.iter()) {
+            *dst = dst.wrapping_add(*src);
+        }
+    }
+
+    #[inline(always)]
+    pub fn remove_row(&mut self, row: &[i16; HIDDEN_SIZE_HUGE]) {
+        for (dst, src) in self.vals.iter_mut().zip(row.iter()) {
+            *dst = dst.wrapping_sub(*src);
+        }
+    }
+}
+
+impl Default for AccumulatorHuge {
+    fn default() -> Self {
+        Self { vals: [0; HIDDEN_SIZE_HUGE] }
+    }
+}
+
 /// Plain single-output network saved by bullet (`quantised.bin`).
 #[repr(C, align(64))]
 pub struct NetworkPlain {
@@ -180,6 +211,15 @@ pub struct NetworkThreatsLarge {
     pub output_bias: i16,
 }
 
+/// 512-wide plain network `(768 -> 512) x 2 -> 1`.
+#[repr(C, align(64))]
+pub struct NetworkPlainHuge {
+    pub feature_weights: [AccumulatorHuge; INPUTS],
+    pub feature_bias: AccumulatorHuge,
+    pub output_weights: [i16; 2 * HIDDEN_SIZE_HUGE],
+    pub output_bias: i16,
+}
+
 /// Loaded quantized network, auto-detected from file size.
 pub enum Network {
     Plain(NetworkPlain),
@@ -188,6 +228,8 @@ pub enum Network {
     InputBucketed(Box<NetworkInputBucketed>),
     /// Boxed 256-wide plain network (~395 KB struct).
     PlainLarge(Box<NetworkPlainLarge>),
+    /// Boxed 512-wide plain network (~790 KB struct).
+    PlainHuge(Box<NetworkPlainHuge>),
     /// Boxed threat-augmented plain network (~15.5 MB struct).
     Threats(Box<NetworkThreats>),
     /// Boxed threat-augmented 256-wide plain network (~31 MB struct).
@@ -202,6 +244,8 @@ pub const NETWORK_SIZE_BUCKETED: usize = std::mem::size_of::<NetworkBucketed>();
 pub const NETWORK_SIZE_INPUT_BUCKETED: usize = std::mem::size_of::<NetworkInputBucketed>();
 /// Size of the padded 256-wide plain `quantised.bin`.
 pub const NETWORK_SIZE_LARGE: usize = std::mem::size_of::<NetworkPlainLarge>();
+/// Size of the padded 512-wide plain `quantised.bin`.
+pub const NETWORK_SIZE_HUGE: usize = std::mem::size_of::<NetworkPlainHuge>();
 /// Size of the padded 128-wide threat-augmented `quantised.bin`.
 pub const NETWORK_SIZE_THREATS: usize = std::mem::size_of::<NetworkThreats>();
 /// Size of the padded 256-wide threat-augmented `quantised.bin`.
@@ -211,6 +255,7 @@ const _: () = assert!(NETWORK_SIZE == 197_440);
 const _: () = assert!(NETWORK_SIZE_BUCKETED == 201_024);
 const _: () = assert!(NETWORK_SIZE_INPUT_BUCKETED == 1_970_496);
 const _: () = assert!(NETWORK_SIZE_LARGE == 394_816);
+const _: () = assert!(NETWORK_SIZE_HUGE == 789_568);
 const _: () = assert!(NETWORK_SIZE_THREATS == 15_508_288);
 const _: () = assert!(NETWORK_SIZE_THREATS_LARGE == 31_016_512);
 
@@ -277,7 +322,10 @@ impl Network {
         } else if bytes.len() >= NETWORK_SIZE_THREATS {
             load_struct_boxed::<NetworkThreats>(bytes, "EvalFile (threats)")
                 .map(Network::Threats)
-        } else if bytes.len() >= NETWORK_SIZE_LARGE && bytes.len() < NETWORK_SIZE_INPUT_BUCKETED {
+        } else if bytes.len() >= NETWORK_SIZE_HUGE && bytes.len() < NETWORK_SIZE_INPUT_BUCKETED {
+            load_struct_boxed::<NetworkPlainHuge>(bytes, "EvalFile (plain 512)")
+                .map(Network::PlainHuge)
+        } else if bytes.len() >= NETWORK_SIZE_LARGE && bytes.len() < NETWORK_SIZE_HUGE {
             load_struct_boxed::<NetworkPlainLarge>(bytes, "EvalFile (plain 256)")
                 .map(Network::PlainLarge)
         } else if bytes.len() >= NETWORK_SIZE_INPUT_BUCKETED {
@@ -302,6 +350,7 @@ impl Network {
         match self {
             Network::Plain(_)
             | Network::PlainLarge(_)
+            | Network::PlainHuge(_)
             | Network::Threats(_)
             | Network::ThreatsLarge(_) => 1,
             Network::Bucketed(_) | Network::InputBucketed(_) => OUTPUT_BUCKETS,
@@ -312,9 +361,16 @@ impl Network {
     #[inline]
     pub fn hidden_size(&self) -> usize {
         match self {
+            Network::PlainHuge(_) => HIDDEN_SIZE_HUGE,
             Network::PlainLarge(_) | Network::ThreatsLarge(_) => HIDDEN_SIZE_LARGE,
             _ => HIDDEN_SIZE,
         }
+    }
+
+    /// True for the 512-wide plain network.
+    #[inline]
+    pub fn is_huge(&self) -> bool {
+        matches!(self, Network::PlainHuge(_))
     }
 
     /// True for the 256-wide plain/threat networks.
@@ -342,7 +398,16 @@ impl Network {
             Network::Bucketed(n) => &n.feature_weights,
             Network::InputBucketed(n) => &n.feature_weights,
             Network::Threats(n) => &n.feature_weights,
-            Network::PlainLarge(_) | Network::ThreatsLarge(_) => &[],
+            Network::PlainLarge(_) | Network::PlainHuge(_) | Network::ThreatsLarge(_) => &[],
+        }
+    }
+
+    /// Feature weights of the 512-wide network (`&[]` for other variants).
+    #[inline]
+    pub fn feature_weights_huge(&self) -> &[AccumulatorHuge] {
+        match self {
+            Network::PlainHuge(n) => &n.feature_weights,
+            _ => &[],
         }
     }
 
@@ -363,9 +428,17 @@ impl Network {
             Network::Bucketed(n) => &n.feature_bias,
             Network::InputBucketed(n) => &n.feature_bias,
             Network::Threats(n) => &n.feature_bias,
-            Network::PlainLarge(_) | Network::ThreatsLarge(_) => {
+            Network::PlainLarge(_) | Network::PlainHuge(_) | Network::ThreatsLarge(_) => {
                 panic!("large network has no 128-wide accumulator")
             }
+        }
+    }
+
+    #[inline]
+    pub fn feature_bias_huge(&self) -> &AccumulatorHuge {
+        match self {
+            Network::PlainHuge(n) => &n.feature_bias,
+            _ => panic!("not a 512-wide network"),
         }
     }
 
@@ -449,6 +522,47 @@ impl Network {
         }
     }
 
+    /// Builds both 512-wide perspective accumulators from scratch for `board`.
+    #[inline]
+    pub fn init_accumulators_huge(&self, board: &Board, out: &mut [AccumulatorHuge; 2]) {
+        if !self.is_huge() {
+            return;
+        }
+        for perspective in [Color::White, Color::Black] {
+            self.refresh_perspective_huge(board, perspective, &mut out[perspective as usize]);
+        }
+    }
+
+    /// Rebuilds one 512-wide perspective accumulator from scratch for `board`.
+    pub fn refresh_perspective_huge(
+        &self,
+        board: &Board,
+        perspective: Color,
+        acc: &mut AccumulatorHuge,
+    ) {
+        let weights = self.feature_weights_huge();
+        if weights.is_empty() {
+            return;
+        }
+        *acc = *self.feature_bias_huge();
+        for color in [Color::White, Color::Black] {
+            let own = color == perspective;
+            for piece in [
+                Piece::Pawn,
+                Piece::Knight,
+                Piece::Bishop,
+                Piece::Rook,
+                Piece::Queen,
+                Piece::King,
+            ] {
+                for sq in board.colored_pieces(color, piece) {
+                    let idx = Self::feature_index(perspective, own, piece, sq);
+                    acc.add_row(&weights[idx].vals);
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     fn output_head_large(&self) -> (&[i16], i16) {
         match self {
@@ -480,6 +594,33 @@ impl Network {
         let mut output = dot_screlu_avx2(&us.vals, &weights[..HIDDEN_SIZE_LARGE]);
         output = output.wrapping_add(dot_screlu_avx2(&them.vals, &weights[HIDDEN_SIZE_LARGE..]));
         finish_eval(output, bias)
+    }
+
+    /// Quantized forward pass for the 512-wide plain network.
+    #[inline(always)]
+    pub fn evaluate_huge(&self, us: &AccumulatorHuge, them: &AccumulatorHuge) -> i32 {
+        let Network::PlainHuge(n) = self else { unreachable!() };
+        let mut output: i32 = 0;
+        for (&input, &weight) in us.vals.iter().zip(n.output_weights[..HIDDEN_SIZE_HUGE].iter()) {
+            output += screlu(input) * i32::from(weight);
+        }
+        for (&input, &weight) in them.vals.iter().zip(n.output_weights[HIDDEN_SIZE_HUGE..].iter()) {
+            output += screlu(input) * i32::from(weight);
+        }
+        finish_eval(output, n.output_bias)
+    }
+
+    /// AVX2 forward pass for the 512-wide plain network.
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    pub fn evaluate_fast_huge(&self, us: &AccumulatorHuge, them: &AccumulatorHuge) -> i32 {
+        let Network::PlainHuge(n) = self else { unreachable!() };
+        let mut output = dot_screlu_avx2(&us.vals, &n.output_weights[..HIDDEN_SIZE_HUGE]);
+        output = output.wrapping_add(dot_screlu_avx2(
+            &them.vals,
+            &n.output_weights[HIDDEN_SIZE_HUGE..],
+        ));
+        finish_eval(output, n.output_bias)
     }
 
     /// King-bucket index and horizontal-flip mask for `perspective`, matching
@@ -597,6 +738,7 @@ impl Network {
                 (&n.output_weights[start..start + 2 * HIDDEN_SIZE], n.output_bias[bucket])
             }
             Network::PlainLarge(n) => (&n.output_weights, n.output_bias),
+            Network::PlainHuge(n) => (&n.output_weights, n.output_bias),
             Network::Threats(n) => (&n.output_weights, n.output_bias),
             Network::ThreatsLarge(n) => (&n.output_weights, n.output_bias),
         }
@@ -615,6 +757,7 @@ impl Network {
                 Network::Bucketed(n) => &n.output_weights,
                 Network::InputBucketed(n) => &n.output_weights,
                 Network::PlainLarge(n) => &n.output_weights,
+                Network::PlainHuge(n) => &n.output_weights,
                 Network::Threats(n) => &n.output_weights,
                 Network::ThreatsLarge(n) => &n.output_weights,
             };
@@ -715,6 +858,11 @@ fn screlu(x: i16) -> i32 {
 /// incremental accumulators. Used in parity/consistency tests.
 pub fn reference_eval(net: &Network, board: &Board) -> i32 {
     let stm = board.side_to_move() as usize;
+    if net.is_huge() {
+        let mut acc = [AccumulatorHuge::default(); 2];
+        net.init_accumulators_huge(board, &mut acc);
+        return net.evaluate_huge(&acc[stm], &acc[1 - stm]);
+    }
     if net.is_large() {
         let mut acc = [AccumulatorLarge::default(); 2];
         net.init_accumulators_large(board, &mut acc);
@@ -891,6 +1039,37 @@ pub(crate) mod tests {
         write_i16(l1w_end, ((next() as u32 % 2001) as i32 - 1000) as i16);
     }
 
+    /// Deterministic synthetic 512-wide plain network.
+    pub(crate) fn synthetic_network_huge(seed: i64) -> Network {
+        let mut buf = vec![0u8; NETWORK_SIZE_HUGE];
+        let mut state = seed as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as i32
+        };
+        let mut write_i16 = |offset: usize, val: i16| {
+            let le = val.to_le_bytes();
+            buf[offset] = le[0];
+            buf[offset + 1] = le[1];
+        };
+        let l0w_end = INPUTS * HIDDEN_SIZE_HUGE * 2;
+        let l0b_end = l0w_end + HIDDEN_SIZE_HUGE * 2;
+        let l1w_end = l0b_end + 2 * HIDDEN_SIZE_HUGE * 2;
+        for off in (0..l0w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0w_end..l0b_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 401) as i32 - 200) as i16);
+        }
+        for off in (l0b_end..l1w_end).step_by(2) {
+            write_i16(off, ((next() as u32 % 121) as i32 - 60) as i16);
+        }
+        write_i16(l1w_end, ((next() as u32 % 2001) as i32 - 1000) as i16);
+        Network::from_bytes(&buf).unwrap()
+    }
+
     /// Deterministic synthetic 128-wide threat-augmented network.
     pub(crate) fn synthetic_threats_network(seed: i64) -> Network {
         let mut buf = vec![0u8; NETWORK_SIZE_THREATS];
@@ -920,6 +1099,13 @@ pub(crate) mod tests {
             NETWORK_SIZE_LARGE,
             768 * 256 * 2 + 256 * 2 + 512 * 2 + 2 + 62
         );
+        assert_eq!(
+            NETWORK_SIZE_HUGE,
+            768 * 512 * 2 + 512 * 2 + 1024 * 2 + 2 + 62
+        );
+        assert_eq!(synthetic_network_huge(1).hidden_size(), HIDDEN_SIZE_HUGE);
+        assert!(synthetic_network_huge(1).is_huge());
+        assert_eq!(synthetic_network_huge(1).output_buckets(), 1);
         assert_eq!(
             NETWORK_SIZE_THREATS,
             threats::TOTAL_INPUTS * 128 * 2 + 128 * 2 + 256 * 2 + 2 + 62
@@ -1006,6 +1192,7 @@ pub(crate) mod tests {
             Network::Bucketed(n) => &mut n.output_weights,
             Network::InputBucketed(n) => &mut n.output_weights,
             Network::PlainLarge(n) => &mut n.output_weights,
+            Network::PlainHuge(n) => &mut n.output_weights,
             Network::Threats(n) => &mut n.output_weights,
             Network::ThreatsLarge(n) => &mut n.output_weights,
         };
@@ -1031,6 +1218,24 @@ pub(crate) mod tests {
             let net = synthetic_threats_network(13);
             assert!(net.can_fast_eval());
             assert_fast_eval_parity(&net);
+        }
+        {
+            let net = synthetic_network_huge(19);
+            assert!(net.can_fast_eval());
+            let fens = [
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            ];
+            for fen in fens {
+                let board: Board = fen.parse().unwrap();
+                let mut acc = [AccumulatorHuge::default(); 2];
+                net.init_accumulators_huge(&board, &mut acc);
+                let stm = board.side_to_move() as usize;
+                assert_eq!(
+                    net.evaluate_fast_huge(&acc[stm], &acc[1 - stm]),
+                    net.evaluate_huge(&acc[stm], &acc[1 - stm])
+                );
+            }
         }
         {
             let net = synthetic_threats_network_large(17);

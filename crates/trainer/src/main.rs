@@ -32,8 +32,8 @@ use bullet_lib::{
 };
 use engine::cozy_chess::Board;
 use engine::nnue::{
-    Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, NETWORK_SIZE_LARGE,
-    NETWORK_SIZE_THREATS, NETWORK_SIZE_THREATS_LARGE, OUTPUT_BUCKETS,
+    Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_HUGE, NETWORK_SIZE_INPUT_BUCKETED,
+    NETWORK_SIZE_LARGE, NETWORK_SIZE_THREATS, NETWORK_SIZE_THREATS_LARGE, OUTPUT_BUCKETS,
 };
 use engine::threats;
 use threat_inputs::Chess768Threats;
@@ -131,6 +131,9 @@ fn usage() {
            --loss-asym F           sf loss asymmetry (default 0.2287)\n\
            --smart-skip BOOL       use Stockfish-style soft skip curves (piececount/ply/decided) (default false)\n\
            --decided-accept F      smart-skip acceptance for |eval| >= max-eval (default 0.3)\n\
+           --aux-frac F            keep this fraction of tactical/check/high-eval positions the filter would drop (default 0)\n\
+           --entry-weight-contested F  entry weight boost for low-|eval| positions: w = 1 + F*exp(-(eval/sigma)^2) (default 0)\n\
+           --entry-weight-sigma CP     sigma for the contestedness weight (default 150)\n\
            --save-rate N           checkpoint every N superbatches (default: only at the end)\n\
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
            --qat BOOL             quantisation-aware training (fake quant + STE; plain output only) (default false)\n\
@@ -249,6 +252,70 @@ fn smart_skip_filter(board: &VBoard, mv: VMove, eval: i16, _wdl: f32) -> bool {
     false
 }
 
+/// Configuration for the auxiliary subset filter (`--aux-frac`): mirrors the
+/// builtin filter but deterministically keeps a fraction of the otherwise
+/// rejected tactical, in-check, and high-eval positions.
+#[derive(Clone, Copy)]
+struct AuxFilterCfg {
+    min_ply: u32,
+    min_pieces: u32,
+    max_eval: u32,
+    filter_check: bool,
+    filter_tactical: bool,
+    random_skip: f32,
+    aux_frac: f32,
+    salt: u64,
+}
+
+static AUX_FILTER_CFG: std::sync::OnceLock<AuxFilterCfg> = std::sync::OnceLock::new();
+
+fn aux_filter(board: &VBoard, mv: VMove, eval: i16, _wdl: f32) -> bool {
+    let cfg = AUX_FILTER_CFG.get().unwrap();
+    let ply = board.ply();
+    if ply < cfg.min_ply as usize {
+        return true;
+    }
+    let pieces = board.pieces.occupied().count();
+    if pieces < cfg.min_pieces {
+        return true;
+    }
+    let base = board.pieces.occupied().inner()
+        ^ ((eval as u16 as u64) << 32)
+        ^ ((ply as u64) << 48)
+        ^ ((mv.from().index() as u64) << 8)
+        ^ ((mv.to().index() as u64) << 16)
+        ^ cfg.salt;
+    let h = skip_mix64(base);
+    let keep = |bits: u64| ((bits & 0xFFFF) as f64 / 65_536.0) < f64::from(cfg.aux_frac);
+    let abs_eval = i32::from(eval).unsigned_abs();
+    if abs_eval >= cfg.max_eval {
+        return !keep(h);
+    }
+    if cfg.filter_tactical && board.is_tactical(mv) {
+        return !keep(h >> 16);
+    }
+    if cfg.filter_check && board.in_check() {
+        return !keep(h >> 32);
+    }
+    if cfg.random_skip > 0.0 && ((h >> 48) & 0xFFFF) as f64 / 65_536.0 < f64::from(cfg.random_skip) {
+        return true;
+    }
+    false
+}
+
+/// Priority entry weights (`--entry-weight-contested`): positions near equal
+/// get a higher loss weight, w = 1 + contested * exp(-(score/sigma)^2).
+static PRIORITY_WEIGHT: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+
+fn priority_weight(pos: &bullet_lib::game::formats::bulletformat::ChessBoard) -> f32 {
+    let &(contested, sigma) = PRIORITY_WEIGHT.get().unwrap_or(&(0.0, 150.0));
+    if contested <= 0.0 {
+        return 1.0;
+    }
+    let x = f32::from(pos.score) / sigma.max(1.0);
+    1.0 + contested * (-x * x).exp()
+}
+
 struct TrainArgs {
     data: String,
     out: String,
@@ -272,6 +339,9 @@ struct TrainArgs {
     loss: (LossKind, f32, f32),
     smart_skip: bool,
     decided_accept: f32,
+    aux_frac: f32,
+    weight_contested: f32,
+    weight_sigma: f32,
     save_rate: Option<usize>,
     init_from: Option<String>,
     input_buckets: bool,
@@ -306,6 +376,9 @@ impl Default for TrainArgs {
             loss: (LossKind::Mse, 2.434f32, 0.2287f32),
             smart_skip: false,
             decided_accept: 0.3,
+            aux_frac: 0.0,
+            weight_contested: 0.0,
+            weight_sigma: 150.0,
             save_rate: None,
             init_from: None,
             input_buckets: false,
@@ -367,6 +440,11 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--loss-asym" => cfg.loss.2 = next().parse().unwrap_or(0.2287),
             "--smart-skip" => cfg.smart_skip = parse_bool(&next()),
             "--decided-accept" => cfg.decided_accept = next().parse().unwrap_or(0.3),
+            "--aux-frac" => cfg.aux_frac = next().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0),
+            "--entry-weight-contested" => {
+                cfg.weight_contested = next().parse::<f32>().unwrap_or(0.0).max(0.0)
+            }
+            "--entry-weight-sigma" => cfg.weight_sigma = next().parse::<f32>().unwrap_or(150.0).max(1.0),
             "--save-rate" => cfg.save_rate = next().parse().ok(),
             "--init-from" => cfg.init_from = Some(next()),
             "--input-buckets" => cfg.input_buckets = parse_bool(&next()),
@@ -428,12 +506,16 @@ fn run_train(args: &[String]) {
         );
         std::process::exit(2);
     }
-    if cfg.hidden != 128 && cfg.hidden != 256 {
-        eprintln!("error: --hidden must be 128 or 256, got {}", cfg.hidden);
+    if cfg.hidden != 128 && cfg.hidden != 256 && cfg.hidden != 512 {
+        eprintln!("error: --hidden must be 128, 256 or 512, got {}", cfg.hidden);
         std::process::exit(2);
     }
-    if cfg.hidden == 256 && (cfg.input_buckets || cfg.output_buckets != 1) {
-        eprintln!("error: --hidden 256 is only supported for plain output (no input/output buckets)");
+    if cfg.hidden >= 256 && (cfg.input_buckets || cfg.output_buckets != 1) {
+        eprintln!("error: --hidden >= 256 is only supported for plain output (no input/output buckets)");
+        std::process::exit(2);
+    }
+    if cfg.hidden == 512 && cfg.threats {
+        eprintln!("error: --hidden 512 is not supported with --threats");
         std::process::exit(2);
     }
     if cfg.qat && (cfg.input_buckets || cfg.output_buckets != 1) {
@@ -467,7 +549,7 @@ fn run_train(args: &[String]) {
     let end_superbatch = cfg.superbatches;
 
     println!(
-        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} qat={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} loss={:?} init_from={}",
+        "trainer: shards={} bytes={} est_positions={} batch_size={} batches_per_superbatch={} superbatches={} hidden={} qat={} output_buckets={} filter_check={} filter_tactical={} max_eval={} min_pieces={} random_skip={} smart_skip={} aux_frac={} weight_contested={} loss={:?} init_from={}",
         files.len(),
         total_bytes,
         est_positions,
@@ -483,6 +565,8 @@ fn run_train(args: &[String]) {
         cfg.min_pieces,
         cfg.random_skip,
         cfg.smart_skip,
+        cfg.aux_frac,
+        cfg.weight_contested,
         cfg.loss.0,
         cfg.init_from.as_deref().unwrap_or("-")
     );
@@ -524,6 +608,18 @@ fn run_train(args: &[String]) {
             salt: 0x5EED_1234_ABCD_0001,
         });
         ViriFilter::Custom(smart_skip_filter)
+    } else if cfg.aux_frac > 0.0 {
+        let _ = AUX_FILTER_CFG.set(AuxFilterCfg {
+            min_ply: cfg.min_ply,
+            min_pieces: cfg.min_pieces,
+            max_eval: cfg.max_eval,
+            filter_check: cfg.filter_check,
+            filter_tactical: cfg.filter_tactical,
+            random_skip: cfg.random_skip,
+            aux_frac: cfg.aux_frac,
+            salt: 0xA5A5_1234_5678_9ABC,
+        });
+        ViriFilter::Custom(aux_filter)
     } else {
         let mut filter = Filter::default();
         filter.min_ply = cfg.min_ply;
@@ -542,6 +638,7 @@ fn run_train(args: &[String]) {
         ViriFilter::Builtin(filter)
     };
     let _ = SF_LOSS_PARAMS.set((cfg.loss.1, cfg.loss.2));
+    let _ = PRIORITY_WEIGHT.set((cfg.weight_contested, cfg.weight_sigma));
     let use_sf_loss = cfg.loss.0 == LossKind::Sf;
     let hidden = cfg.hidden;
     let qat = cfg.qat;
@@ -562,6 +659,7 @@ fn run_train(args: &[String]) {
             .inputs(Chess768Threats)
             .seed(cfg.seed)
             .use_device(cfg.device)
+            .datapoint_weight_function(priority_weight)
             .save_format(&[
                 SavedFormat::id("l0w").round().quantise::<i16>(QA),
                 SavedFormat::id("l0b").round().quantise::<i16>(QA),
@@ -593,6 +691,7 @@ fn run_train(args: &[String]) {
             .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
             .seed(cfg.seed)
             .use_device(cfg.device)
+            .datapoint_weight_function(priority_weight)
             .save_format(&[
                 SavedFormat::id("l0w")
                     .transform(move |store, weights| {
@@ -639,6 +738,7 @@ fn run_train(args: &[String]) {
             .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
             .seed(cfg.seed)
             .use_device(cfg.device)
+            .datapoint_weight_function(priority_weight)
             .save_format(&[
                 SavedFormat::id("l0w").round().quantise::<i16>(QA),
                 SavedFormat::id("l0b").round().quantise::<i16>(QA),
@@ -666,6 +766,7 @@ fn run_train(args: &[String]) {
             .inputs(Chess768)
             .seed(cfg.seed)
             .use_device(cfg.device)
+            .datapoint_weight_function(priority_weight)
             .save_format(&[
                 SavedFormat::id("l0w").round().quantise::<i16>(QA),
                 SavedFormat::id("l0b").round().quantise::<i16>(QA),
@@ -713,6 +814,8 @@ fn run_train(args: &[String]) {
         } else {
             NETWORK_SIZE_THREATS
         }
+    } else if cfg.hidden == 512 {
+        NETWORK_SIZE_HUGE
     } else if cfg.hidden == 256 {
         NETWORK_SIZE_LARGE
     } else if cfg.input_buckets {

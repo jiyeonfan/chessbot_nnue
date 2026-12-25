@@ -48,7 +48,7 @@ GEN="${HARNESS_GEN:-$NEXT_GEN}"
 # ---- Tunables --------------------------------------------------------------
 SEED="${HARNESS_SEED:-$((1000 + GEN))}"
 DATAGEN_THREADS="${HARNESS_DATAGEN_THREADS:-12}"
-DATAGEN_GAMES="${HARNESS_GAMES:-12000}"
+DATAGEN_GAMES="${HARNESS_GAMES:-24000}"
 DATAGEN_NODES="${HARNESS_NODES:-6500}"
 DATAGEN_HASH="${HARNESS_DATAGEN_HASH:-16}"
 WIN_STREAK="${HARNESS_WIN_STREAK:-6}"
@@ -57,11 +57,30 @@ OPENING_RANDOM_MAX_PLY="${HARNESS_OPENING_RANDOM_MAX_PLY:-20}"
 OPENING_MARGIN="${HARNESS_OPENING_MARGIN:-50}"
 OPENING_CANDIDATES="${HARNESS_OPENING_CANDIDATES:-4}"
 MIRROR="${HARNESS_MIRROR:-1}"
-# With 12 datagen threads, each 12,000-game generation writes 12 shards
-# (~1.3M positions); 192 shards keeps roughly sixteen generations (~87 MB,
-# well under the 512 MB byte cap) in the rolling replay window.
-MAX_SHARDS="${HARNESS_MAX_SHARDS:-192}"
-MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-512}"
+# Tiered search: cheap search for positions whose labels the training filter
+# discards, deep (--nodes) search with score-stop for trainable positions.
+TIERED="${HARNESS_TIERED:-1}"
+CHEAP_NODES="${HARNESS_CHEAP_NODES:-1500}"
+# Write only positions passing the training filter (splits games into runs).
+STORE_TRAINABLE="${HARNESS_STORE_TRAINABLE:-1}"
+# Append N-ply Syzygy-labeled sample games at <=5-piece game end.
+TB_SAMPLES="${HARNESS_TB_SAMPLES:-4}"
+TB_LABEL_CP="${HARNESS_TB_LABEL_CP:-900}"
+# Datagen opening book: UHO Lichess 4852 EPD when present (diverse openings),
+# else the SPRT book.
+DATAGEN_BOOK="${HARNESS_DATAGEN_BOOK:-}"
+if [ -z "$DATAGEN_BOOK" ]; then
+  if [ -f "$ROOT/data/UHO_Lichess_4852_v1.epd" ]; then
+    DATAGEN_BOOK="$ROOT/data/UHO_Lichess_4852_v1.epd"
+  else
+    DATAGEN_BOOK="$BOOK"
+  fi
+fi
+# With 12 datagen threads, each 24,000-game generation writes 12 shards
+# (~1.36M trainable positions with --store-trainable); 576 shards keeps ~48
+# generations (~65M trainable positions) under the 1 GB byte cap.
+MAX_SHARDS="${HARNESS_MAX_SHARDS:-576}"
+MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-1024}"
 HIDDEN_SIZE=128
 
 TRAIN_THREADS="${HARNESS_TRAIN_THREADS:-4}"
@@ -90,9 +109,13 @@ OUTPUT_BUCKETS="${HARNESS_OUTPUT_BUCKETS:-1}"
 if [ "$INPUT_BUCKETS" = "1" ]; then
   OUTPUT_BUCKETS=8
 fi
-# Optional warm start from a bullet checkpoint directory (e.g.
-# "$CHECKPOINT_DIR/incumbent"); empty = train from scratch.
-INIT_FROM="${HARNESS_INIT_FROM:-}"
+# Auxiliary subset filter and priority entry weighting (trainer options).
+AUX_FRAC="${HARNESS_AUX_FRAC:-0.0}"
+WEIGHT_CONTESTED="${HARNESS_WEIGHT_CONTESTED:-0.0}"
+WEIGHT_SIGMA="${HARNESS_WEIGHT_SIGMA:-150}"
+# Warm start: "auto" (default) uses checkpoints/incumbent when its exported net
+# matches the candidate architecture, else trains from scratch; empty disables.
+INIT_FROM="${HARNESS_INIT_FROM:-auto}"
 # Data-selection filters (Stockfish nnue-pytorch style): skip decided
 # positions / low-material positions / random fraction, and loss function.
 # Stockfish-style decided-position filter: drop |eval| >= 1000 cp. Direct
@@ -110,6 +133,24 @@ LOSS_ASYM="${HARNESS_LOSS_ASYM:-0.2287}"
 SWA="${HARNESS_SWA:-1}"
 SWA_LAST="${HARNESS_SWA_LAST:-2}"
 SWA_SAVE_RATE=4
+
+if [ "$INIT_FROM" = "auto" ]; then
+  INIT_FROM=""
+  if [ -f "$CHECKPOINT_DIR/incumbent/quantised.bin" ]; then
+    inc_size=$(stat -c %s "$CHECKPOINT_DIR/incumbent/quantised.bin")
+    want_size=""
+    if [ "$THREATS" = "1" ]; then
+      if [ "$HIDDEN" = "256" ]; then want_size=31016512; else want_size=15508288; fi
+    elif [ "$INPUT_BUCKETS" = "1" ]; then want_size=1970496
+    elif [ "$OUTPUT_BUCKETS" = "8" ]; then want_size=201024
+    elif [ "$HIDDEN" = "512" ]; then want_size=789568
+    elif [ "$HIDDEN" = "256" ]; then want_size=394816
+    else want_size=197440; fi
+    if [ "$inc_size" = "$want_size" ]; then
+      INIT_FROM="$CHECKPOINT_DIR/incumbent"
+    fi
+  fi
+fi
 
 # rounds * 2 games (colour reversed). Retrain noise across seeds is ~7-10
 # Elo and the [0, 5] SPRT has ~+-12.6 Elo resolution at 2400 games, so the
@@ -153,22 +194,42 @@ mirror_args=()
 if [ "$MIRROR" = "1" ]; then
   mirror_args=(--mirror-augment)
 fi
+tier_args=()
+if [ "$TIERED" = "1" ]; then
+  tier_args=(--tiered --cheap-nodes "$CHEAP_NODES")
+fi
+store_args=()
+if [ "$STORE_TRAINABLE" = "1" ]; then
+  store_args=(--store-trainable)
+fi
+tb_args=()
+if [ "$TB_SAMPLES" != "0" ]; then
+  tb_args=(--tb-samples "$TB_SAMPLES" --tb-label-cp "$TB_LABEL_CP")
+fi
 SHARD_PREFIX="$REPLAY_DIR/gen-${GEN}-seed${SEED}"
 rm -f "${SHARD_PREFIX}.vf" "${SHARD_PREFIX}"-t*.vf
-log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES threads=$DATAGEN_THREADS eval=$([ -f "$INCUMBENT" ] && echo "$INCUMBENT" || echo pst)"
+log "datagen: games=$DATAGEN_GAMES nodes=$DATAGEN_NODES cheap_nodes=$CHEAP_NODES tiered=$TIERED store_trainable=$STORE_TRAINABLE tb_samples=$TB_SAMPLES mirror=$MIRROR threads=$DATAGEN_THREADS book=$DATAGEN_BOOK eval=$([ -f "$INCUMBENT" ] && echo "$INCUMBENT" || echo pst)"
 "$DATAGEN" \
   --threads "$DATAGEN_THREADS" \
   --games "$DATAGEN_GAMES" \
   --nodes "$DATAGEN_NODES" \
   --hash "$DATAGEN_HASH" \
   --out "${SHARD_PREFIX}.vf" \
-  --book "$BOOK" \
+  --book "$DATAGEN_BOOK" \
   --seed "$SEED" \
   --win-streak "$WIN_STREAK" \
   --opening-random-moves "$OPENING_RANDOM_MOVES" \
   --opening-random-max-ply "$OPENING_RANDOM_MAX_PLY" \
   --opening-margin "$OPENING_MARGIN" \
   --opening-candidates "$OPENING_CANDIDATES" \
+  --max-eval "$MAX_EVAL" \
+  --min-ply "$MIN_PLY" \
+  --min-pieces "$MIN_PIECES" \
+  --filter-check "$FILTER_CHECK" \
+  --filter-tactical "$FILTER_TACTICAL" \
+  "${tier_args[@]}" \
+  "${store_args[@]}" \
+  "${tb_args[@]}" \
   "${mirror_args[@]}" \
   "${eval_args[@]}" >>"$GEN_LOG" 2>&1
 
@@ -191,12 +252,12 @@ done
 shard_count=$(ls -1 "$REPLAY_DIR"/*.vf 2>/dev/null | wc -l)
 # .vf shards are ~4.3 bytes per recorded position (32-byte game header + 4-byte pairs).
 est_positions=$((total_bytes * 10 / 43))
-threshold_positions=$((HIDDEN_SIZE * 1000000))
-log "replay-window: shards=$shard_count bytes=$total_bytes est_positions=$est_positions positions_per_neuron=$((est_positions / HIDDEN_SIZE)) max_shards=$MAX_SHARDS max_mb=$MAX_DATA_MB"
+threshold_positions=$((HIDDEN * 1000000))
+log "replay-window: shards=$shard_count bytes=$total_bytes est_positions=$est_positions positions_per_neuron=$((est_positions / HIDDEN)) hidden=$HIDDEN max_shards=$MAX_SHARDS max_mb=$MAX_DATA_MB"
 if [ "$est_positions" -ge "$threshold_positions" ]; then
-  log "scale: replay meets 1M positions/neuron at hidden=$HIDDEN_SIZE ($threshold_positions positions); ready to scale hidden layer"
+  log "scale: replay meets 1M positions/neuron at hidden=$HIDDEN ($threshold_positions positions); ready to scale hidden layer"
 else
-  log "scale: hidden=$HIDDEN_SIZE scaling deferred (need $threshold_positions positions for 1M/neuron, have $est_positions)"
+  log "scale: hidden=$HIDDEN scaling deferred (need $threshold_positions positions for 1M/neuron, have $est_positions)"
 fi
 
 if [ "$shard_count" -eq 0 ]; then
@@ -220,7 +281,7 @@ if [ "$SWA" = "1" ] && [ "$INPUT_BUCKETS" != "1" ] && [ "$OUTPUT_BUCKETS" = "1" 
   swa_active=1
   train_extra+=(--save-rate "$SWA_SAVE_RATE")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT threats=$THREATS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT threats=$THREATS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP aux_frac=$AUX_FRAC weight_contested=$WEIGHT_CONTESTED loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
@@ -244,6 +305,9 @@ log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$T
   --loss-asym "$LOSS_ASYM" \
   --hidden "$HIDDEN" \
   --qat "$QAT" \
+  --aux-frac "$AUX_FRAC" \
+  --entry-weight-contested "$WEIGHT_CONTESTED" \
+  --entry-weight-sigma "$WEIGHT_SIGMA" \
   --input-buckets "$INPUT_BUCKETS" \
   --output-buckets "$OUTPUT_BUCKETS" \
   --threats "$THREATS" \

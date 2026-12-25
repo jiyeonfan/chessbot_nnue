@@ -30,12 +30,12 @@ def detect(raw_size_bytes):
         sys.exit(f"raw.bin size {raw_size_bytes} is not a multiple of 4")
     n = raw_size_bytes // 4
     for inputs in (INPUTS_PLAIN, INPUTS_THREATS):
-        for hidden in (128, 256):
+        for hidden in (128, 256, 512):
             if n == layout(hidden, inputs)[4]:
                 return hidden, inputs
     sys.exit(
         f"unexpected raw.bin weight count {n} "
-        "(expected 128/256-wide plain or 768+threats net)"
+        "(expected 128/256/512-wide plain or 768+threats net)"
     )
 
 
