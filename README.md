@@ -5,24 +5,26 @@ self-play training harness written in Rust. It runs end-to-end on a single
 desktop workstation: self-play datagen → rolling replay window → CUDA NNUE
 training → parity verification → `fastchess` SPRT gating → promotion.
 
-Current status: milestones M0–M6 are complete, and the automated harness has
-run through generation 55 (11 promotions; incumbent remains gen-51). The
-self-play eval loop plateaued at ~2100–2150 Elo (diagnosed in
-`docs/RESULTS.md`); search v2 then added +77.7 Elo at the 5,000-node match
-control (H2H ~2174–2209), the SPRT cap was raised to 3,000 rounds (~±8 Elo),
-and the trainer gained Stockfish-style data filters (`--max-eval 1000`
-default) and datagen got search-verified random top-k openings. Gen 56 is next.
+Current status: milestones M0–M6 are complete; the harness has run through
+generation 58 (12 promotions). After the gen-51 plateau (~2100–2150 Elo),
+gens 52–57 adopted H=256 nets, horizontal-mirror datagen, SWA, max_eval 1000
+and Syzygy tablebases, but candidates stayed flat (gen 56 +2.3 ± 7.6, gen 57
+−10.0 ± 7.5 vs incumbent). Gen 58 — tiered deep/cheap datagen, aux
+tactical/high-eval subset, priority entry weights, 2× passes/superbatch,
+warm start, learned move-ordering policy, DTZ tablebase scoring and tuned
+LMP/RFP search parameters — **beat the incumbent by +33.03 ± 13.04 Elo**
+(1,994 games, SPRT H1 accepted) and was promoted. Gen 59 is next.
 
 ## Current state
 
 | Item | Value |
 |---|---|
-| Incumbent network | `nets/incumbent.bin` (gen-51, plain `(768 -> 128)x2 -> 1`) |
-| Incumbent SHA-256 | `cae7f8b846c8aba9f844e4a953209b3d220337d96b6d5f6ebb2781e8ac292c79` |
-| Harness state | `NEXT_GEN=57`, `PROMOTIONS=11`, `LAST_GEN=56` (`logs/harness_state.env`) |
-| Replay window | up to 192 shards / 512 MB (~18.4M positions held; ~1.23M positions per generation) |
+| Incumbent network | `nets/incumbent.bin` (gen-58, plain `(768 -> 256)x2 -> 1`, 394,816 bytes, SWA of last 2 checkpoints) |
+| Incumbent SHA-256 | `7ac99fae4227b689fa5491f16cf67ee527798eadbe54f90331b059f001ea966b` |
+| Harness state | `NEXT_GEN=59`, `PROMOTIONS=12`, `LAST_GEN=58` (`logs/harness_state.env`) |
+| Replay window | up to 576 shards / 1,024 MB (~22.7M positions after gen-58; target ~70M trainable once full) |
 | SPRT bounds | `[0, 15]` for the first 3 promotions, then `[0, 5]` (currently `[0, 5]`); 3,000-round cap (6,000 games max, ~±8 Elo) |
-| Next run | `./auto_harness.sh -auto` (trains and gates from gen-57) |
+| Next run | `./auto_harness.sh -auto` (trains and gates from gen-59) |
 
 Generation history (`logs/sprt-gen-*.log`):
 
@@ -51,8 +53,12 @@ gen 14 promoted on the first attempt. Gens 15–55 added promotions at gens 15,
 a self-distillation fixed point (mean candidate gain dropped from +21 to
 +5.6 Elo; gen-51 was a noise-tail promotion and subsequent candidates scored
 −24.5, −22.3, −11.9, +3.5, +3.5 against it); gen 55 was rejected at H0 after
-2,344 games (`−24.5 ± 12.2` Elo). See `docs/RESULTS.md` ("Plateau diagnosis")
-for the full evidence and the search v2 / trainer / datagen updates.
+2,344 games (`−24.5 ± 12.2` Elo), gen 56 at the 6,000-game cap
+(`+2.3 ± 7.6`), and gen 57 at H0 after 4,378 games (`−10.0 ± 7.5`). Gen 58
+promoted on the first attempt (`+33.03 ± 13.04` Elo at 1,994 games, LLR 2.97).
+See `docs/RESULTS.md` ("Plateau diagnosis" and "Experiments: datagen CPU
+allocation, data quality, trainer options, search tuning") for the evidence
+and the search v2 / trainer / datagen updates.
 
 Full benchmarks, experiments, and diagnostics are in
 [`docs/RESULTS.md`](docs/RESULTS.md); the milestone roadmap and scaling notes

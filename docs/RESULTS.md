@@ -879,3 +879,22 @@ Results (positive = first option stronger):
   lmp2+rfp90+fut150 +51.85 +/- 14.77 (1,600, worse than without futility).
   Adopted as search defaults: `lmp1/2/3 = 8/13/20`, `rfp_margin = 90`
   (futility margins unchanged).
+
+### Generation 58: plateau broken (promotion)
+
+Harness run with the adopted stack: 16,000-game tiered datagen (13,000 deep /
+2,000 cheap, score-stop, suffix mirror, store-trainable, TB samples off, UHO
+book = book.epd, Syzygy DTZ on), window 204 shards / 97.7 MB (22.7M stored
+positions), H=256 training with aux-frac 0.1, entry-weight-contested 1.0,
+2.0 passes/superbatch (trainer auto bps), SWA last 2 checkpoints, warm start
+auto from `checkpoints/g57-16`, parity OK (394,816 bytes), SPRT with policy
+enabled (+18.5 Elo both sides) and DTZ default:
+
+- **candidate vs incumbent: +33.03 +/- 13.04 Elo**, 1,994 games, W/D/L
+  837/509/648 (54.74%), LLR 2.97 -> **H1 accepted** (first promotion since
+  gen-51; `PROMOTIONS=12`).
+- New incumbent: `nets/incumbent.bin`, sha256
+  `7ac99fae4227b689fa5491f16cf67ee527798eadbe54f90331b059f001ea966b`
+  (H=256, 394,816 bytes, SWA); state now `NEXT_GEN=59, PROMOTIONS=12,
+  LAST_GEN=58`; `checkpoints/incumbent` holds the gen-58 checkpoint for
+  automatic warm starts.
