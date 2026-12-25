@@ -82,6 +82,9 @@ FILTER_TACTICAL="${HARNESS_FILTER_TACTICAL:-1}"
 # / tuning; see docs/RESULTS.md) and 8 material output buckets.
 HIDDEN="${HARNESS_HIDDEN:-256}"
 QAT="${HARNESS_QAT:-0}"
+# Opt-in Stockfish FullThreats-style threat inputs (768 + 59808 inputs).
+# Tested negative at this data scale (-104.9 +/- 20.5 Elo vs plain, same data/seed).
+THREATS="${HARNESS_THREATS:-0}"
 INPUT_BUCKETS="${HARNESS_INPUT_BUCKETS:-0}"
 OUTPUT_BUCKETS="${HARNESS_OUTPUT_BUCKETS:-1}"
 if [ "$INPUT_BUCKETS" = "1" ]; then
@@ -217,7 +220,7 @@ if [ "$SWA" = "1" ] && [ "$INPUT_BUCKETS" != "1" ] && [ "$OUTPUT_BUCKETS" = "1" 
   swa_active=1
   train_extra+=(--save-rate "$SWA_SAVE_RATE")
 fi
-log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
+log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$TRAIN_BUFFER_MB threads=$TRAIN_THREADS hidden=$HIDDEN qat=$QAT threats=$THREATS filters=$FILTER_CHECK/$FILTER_TACTICAL max_eval=$MAX_EVAL min_pieces=$MIN_PIECES random_skip=$RANDOM_SKIP loss=$LOSS input_buckets=$INPUT_BUCKETS output_buckets=$OUTPUT_BUCKETS init_from=${INIT_FROM:-scratch}"
 "$TRAINER" \
   --data "$REPLAY_DIR" \
   --out "$CANDIDATE" \
@@ -243,6 +246,7 @@ log "train: superbatches=$SUPERBATCHES batch_size=$TRAIN_BATCH_SIZE buffer_mb=$T
   --qat "$QAT" \
   --input-buckets "$INPUT_BUCKETS" \
   --output-buckets "$OUTPUT_BUCKETS" \
+  --threats "$THREATS" \
   "${train_extra[@]}" >>"$GEN_LOG" 2>&1
 
 if [ ! -s "$CANDIDATE" ]; then

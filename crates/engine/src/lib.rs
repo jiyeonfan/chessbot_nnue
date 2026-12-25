@@ -5,6 +5,7 @@ pub mod eval;
 pub mod nnue;
 pub mod search;
 pub mod syzygy;
+pub mod threats;
 pub mod tt;
 pub mod uci;
 

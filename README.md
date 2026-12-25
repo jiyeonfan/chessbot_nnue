@@ -161,7 +161,7 @@ Key harness defaults (all overridable via environment variables):
 |---|---|---|
 | Datagen | 12,000 games, 12 threads, 6,500 nodes, hash 16 MB, search-verified top-k random openings (8 moves, 20-ply window, 50 cp, 4 candidates) | `HARNESS_GAMES`, `HARNESS_DATAGEN_THREADS`, `HARNESS_NODES`, `HARNESS_DATAGEN_HASH`, `HARNESS_WIN_STREAK`, `HARNESS_OPENING_RANDOM_MOVES`, `HARNESS_OPENING_RANDOM_MAX_PLY`, `HARNESS_OPENING_MARGIN`, `HARNESS_OPENING_CANDIDATES`, `HARNESS_MIRROR` |
 | Replay window | 192 shards / 512 MB (~18.4M positions) | `HARNESS_MAX_SHARDS`, `HARNESS_MAX_DATA_MB` |
-| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, hidden 256, lr 1e-3, wdl 0, min ply 16, quiet filter on, max eval 1000, plain output, SWA of last 2 checkpoints (saved every 4 superbatches) | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_HIDDEN`, `HARNESS_QAT`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY`, `HARNESS_FILTER_CHECK`, `HARNESS_FILTER_TACTICAL`, `HARNESS_MAX_EVAL`, `HARNESS_MIN_PIECES`, `HARNESS_TRAIN_RANDOM_SKIP`, `HARNESS_LOSS`, `HARNESS_LOSS_POW`, `HARNESS_LOSS_ASYM`, `HARNESS_SWA`, `HARNESS_SWA_LAST`, `HARNESS_INPUT_BUCKETS`, `HARNESS_OUTPUT_BUCKETS`, `HARNESS_INIT_FROM` |
+| Training | 16 superbatches, batch 16,384, buffer 256 MB, 4 threads, hidden 256, lr 1e-3, wdl 0, min ply 16, quiet filter on, max eval 1000, plain output, SWA of last 2 checkpoints (saved every 4 superbatches) | `HARNESS_SUPERBATCHES`, `HARNESS_BATCHES_PER_SB`, `HARNESS_BATCH_SIZE`, `HARNESS_TRAIN_BUFFER_MB`, `HARNESS_TRAIN_THREADS`, `HARNESS_HIDDEN`, `HARNESS_QAT`, `HARNESS_THREATS`, `HARNESS_LR`, `HARNESS_WDL`, `HARNESS_MIN_PLY`, `HARNESS_FILTER_CHECK`, `HARNESS_FILTER_TACTICAL`, `HARNESS_MAX_EVAL`, `HARNESS_MIN_PIECES`, `HARNESS_TRAIN_RANDOM_SKIP`, `HARNESS_LOSS`, `HARNESS_LOSS_POW`, `HARNESS_LOSS_ASYM`, `HARNESS_SWA`, `HARNESS_SWA_LAST`, `HARNESS_INPUT_BUCKETS`, `HARNESS_OUTPUT_BUCKETS`, `HARNESS_INIT_FROM` |
 | SPRT | 3,000 rounds (6,000 games max, ~±8 Elo), 6 concurrent, 5,000 nodes, `tc=10+0.1`, hash 32 MB, `[0,15]` → `[0,5]` after 3 promotions | `HARNESS_SPRT_ROUNDS`, `HARNESS_SPRT_CONCURRENCY`, `HARNESS_SPRT_NODES`, `HARNESS_SPRT_TC`, `HARNESS_SPRT_HASH`, `HARNESS_SPRT_ELO0`, `HARNESS_SPRT_ELO1`, `HARNESS_SPRT_ALPHA`, `HARNESS_SPRT_BETA` |
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
@@ -245,6 +245,19 @@ pick it up; it can also be set manually.
 - Tests: `SYZYGY_PATH=$PWD/third_party/syzygy cargo test --release -p engine syzygy`
   checks FEN conversion and KQK/KBK win/loss/draw probes (skipped when no
   tables are present).
+
+### Threat features (opt-in, tested negative)
+
+`trainer --threats true` (harness `HARNESS_THREATS=1`) appends Stockfish
+`FullThreats`-style threat inputs (59,808 inputs; `crates/engine/src/threats.rs`,
+trainer `Chess768Threats`) to the 768 piece-square inputs. The engine supports
+128- and 256-wide threat nets with incremental relation-diff accumulator
+updates (full refresh when the side to move moves its king). Feature lists and
+quantized inference match the trainer (unit tests + `trainer parity`). At the
+current data scale it was strongly negative: **-104.9 +/- 20.5 Elo** vs the
+plain same-recipe/same-seed candidate (H=128, 16 superbatches), and ~4-5x
+slower in search/datagen, so it stays opt-in and off by default. See
+`docs/RESULTS.md`.
 
 ### Build, test, and verify
 

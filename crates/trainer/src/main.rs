@@ -33,10 +33,14 @@ use bullet_lib::{
 use engine::cozy_chess::Board;
 use engine::nnue::{
     Network, NETWORK_SIZE, NETWORK_SIZE_BUCKETED, NETWORK_SIZE_INPUT_BUCKETED, NETWORK_SIZE_LARGE,
-    OUTPUT_BUCKETS,
+    NETWORK_SIZE_THREATS, NETWORK_SIZE_THREATS_LARGE, OUTPUT_BUCKETS,
 };
+use engine::threats;
+use threat_inputs::Chess768Threats;
 use viriformat::chess::board::Board as VBoard;
 use viriformat::chess::chessmove::Move as VMove;
+
+mod threat_inputs;
 
 const DEFAULT_HIDDEN_SIZE: usize = 128;
 const SCALE: i32 = 400;
@@ -131,6 +135,7 @@ fn usage() {
            --init-from DIR         warm-start weights + optimiser from a checkpoint dir\n\
            --qat BOOL             quantisation-aware training (fake quant + STE; plain output only) (default false)\n\
            --hidden N             hidden layer width: 128 (default) or 256 (plain output only)\n\
+           --threats BOOL         add Stockfish FullThreats-style threat inputs (768 + 59808 inputs; plain output only) (default false)\n\
            --input-buckets BOOL    10 king-bucket inputs (ChessBucketsMirrored); requires --output-buckets 8 (default false)\n\
            --output-buckets N      output head architecture: 1 (plain) or 8 (MaterialCount::<8>) (default 1)\n\
          \n\
@@ -273,6 +278,7 @@ struct TrainArgs {
     hidden: usize,
     qat: bool,
     output_buckets: usize,
+    threats: bool,
 }
 
 impl Default for TrainArgs {
@@ -306,6 +312,7 @@ impl Default for TrainArgs {
             hidden: DEFAULT_HIDDEN_SIZE,
             qat: false,
             output_buckets: 1,
+            threats: false,
         }
     }
 }
@@ -366,6 +373,7 @@ fn parse_train_args(args: &[String]) -> TrainArgs {
             "--hidden" => cfg.hidden = next().parse().unwrap_or(DEFAULT_HIDDEN_SIZE),
             "--qat" => cfg.qat = parse_bool(&next()),
             "--output-buckets" => cfg.output_buckets = next().parse().unwrap_or(1),
+            "--threats" => cfg.threats = parse_bool(&next()),
             "--help" | "-h" => {
                 usage();
                 std::process::exit(0);
@@ -430,6 +438,12 @@ fn run_train(args: &[String]) {
     }
     if cfg.qat && (cfg.input_buckets || cfg.output_buckets != 1) {
         eprintln!("error: --qat is currently only supported for plain output (no input/output buckets)");
+        std::process::exit(2);
+    }
+    if cfg.threats && (cfg.input_buckets || cfg.output_buckets != 1 || cfg.qat) {
+        eprintln!(
+            "error: --threats is only supported for plain output without --input-buckets or --qat"
+        );
         std::process::exit(2);
     }
     let files = collect_vf_files(&cfg.data);
@@ -540,7 +554,35 @@ fn run_train(args: &[String]) {
         filter,
     );
 
-    if cfg.input_buckets {
+    if cfg.threats {
+        // 768 piece-square + 59,808 threat inputs (Stockfish FullThreats-style).
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(Chess768Threats)
+            .seed(cfg.seed)
+            .use_device(cfg.device)
+            .save_format(&[
+                SavedFormat::id("l0w").round().quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(if use_sf_loss { loss_sf } else { loss_mse })
+            .build(|builder, stm_inputs, ntm_inputs| {
+                let l0 = builder.new_affine("l0", threats::TOTAL_INPUTS, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, 1);
+                let stm_hidden = l0.forward(stm_inputs).screlu();
+                let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                let hidden_layer = stm_hidden.concat(ntm_hidden);
+                l1.forward(hidden_layer)
+            });
+        if let Some(path) = &cfg.init_from {
+            println!("trainer: warming from checkpoint {path}");
+            trainer.load_from_checkpoint(path);
+        }
+        trainer.run(&schedule, &settings, &loader);
+    } else if cfg.input_buckets {
         // 10 king-bucket inputs (ChessBucketsMirrored) with factorised l0f
         // merged into l0w at export time, plus 8 material output buckets.
         let num_input_buckets = get_num_buckets(&INPUT_BUCKET_LAYOUT);
@@ -665,7 +707,13 @@ fn run_train(args: &[String]) {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let expected_size = if cfg.hidden == 256 {
+    let expected_size = if cfg.threats {
+        if cfg.hidden == 256 {
+            NETWORK_SIZE_THREATS_LARGE
+        } else {
+            NETWORK_SIZE_THREATS
+        }
+    } else if cfg.hidden == 256 {
         NETWORK_SIZE_LARGE
     } else if cfg.input_buckets {
         NETWORK_SIZE_INPUT_BUCKETED
@@ -748,7 +796,29 @@ fn run_parity(args: &[String]) {
     };
     let hidden = net.hidden_size();
 
-    if net.has_input_buckets() {
+    if net.has_threats() {
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(Chess768Threats)
+            .save_format(&[
+                SavedFormat::id("l0w").round().quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stm_inputs, ntm_inputs| {
+                let l0 = builder.new_affine("l0", threats::TOTAL_INPUTS, hidden);
+                let l1 = builder.new_affine("l1", 2 * hidden, 1);
+                let stm_hidden = l0.forward(stm_inputs).screlu();
+                let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                let hidden_layer = stm_hidden.concat(ntm_hidden);
+                l1.forward(hidden_layer)
+            });
+        trainer.load_from_checkpoint(&checkpoint);
+        report_parity(&net, &extra_fens, |fen| trainer.eval(fen) * SCALE as f32);
+    } else if net.has_input_buckets() {
         let num_input_buckets = get_num_buckets(&INPUT_BUCKET_LAYOUT);
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()

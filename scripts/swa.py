@@ -13,8 +13,12 @@ import sys
 QA, QB = 255, 64
 
 
-def layout(hidden):
-    n0w = 768 * hidden
+INPUTS_PLAIN = 768
+INPUTS_THREATS = 768 + 59808
+
+
+def layout(hidden, inputs=INPUTS_PLAIN):
+    n0w = inputs * hidden
     n0b = hidden
     n1w = 2 * hidden
     n1b = 1
@@ -25,17 +29,21 @@ def detect(raw_size_bytes):
     if raw_size_bytes % 4:
         sys.exit(f"raw.bin size {raw_size_bytes} is not a multiple of 4")
     n = raw_size_bytes // 4
-    for hidden in (128, 256):
-        if n == layout(hidden)[4]:
-            return hidden
-    sys.exit(f"unexpected raw.bin weight count {n} (expected 128- or 256-wide plain net)")
+    for inputs in (INPUTS_PLAIN, INPUTS_THREATS):
+        for hidden in (128, 256):
+            if n == layout(hidden, inputs)[4]:
+                return hidden, inputs
+    sys.exit(
+        f"unexpected raw.bin weight count {n} "
+        "(expected 128/256-wide plain or 768+threats net)"
+    )
 
 
 def load_raw(path):
     data = open(path, "rb").read()
-    hidden = detect(len(data))
-    n = layout(hidden)[4]
-    return hidden, list(struct.unpack(f"<{n}f", data))
+    hidden, inputs = detect(len(data))
+    n = layout(hidden, inputs)[4]
+    return hidden, inputs, list(struct.unpack(f"<{n}f", data))
 
 
 def q_i16(values, scale):
@@ -50,8 +58,8 @@ def q_i16(values, scale):
     return struct.pack(f"<{len(out)}h", *out)
 
 
-def quantise(hidden, weights):
-    n0w, n0b, n1w, n1b, total = layout(hidden)
+def quantise(hidden, inputs, weights):
+    n0w, n0b, n1w, n1b, total = layout(hidden, inputs)
     l0w = q_i16(weights[:n0w], QA)
     l0b = q_i16(weights[n0w:n0w + n0b], QA)
     l1w = q_i16(weights[n0w + n0b:n0w + n0b + n1w], QB)
@@ -70,27 +78,28 @@ def main():
 
     if args.check:
         raw_path, quant_path = args.check
-        hidden, weights = load_raw(raw_path)
-        got = quantise(hidden, weights)
+        hidden, inputs, weights = load_raw(raw_path)
+        got = quantise(hidden, inputs, weights)
         want = open(quant_path, "rb").read()
-        data_end = 2 * layout(hidden)[4]
+        data_end = 2 * layout(hidden, inputs)[4]
         # bullet's padding bytes after the weight data carry no meaning (often
         # leftover buffer bytes); the engine only reads the weight region.
         if len(got) != len(want) or got[:data_end] != want[:data_end]:
             sys.exit(f"MISMATCH: quantise({raw_path}) != {quant_path}")
-        print(f"OK: {raw_path} (hidden={hidden}) -> {quant_path} weight region byte-identical ({data_end} bytes)")
+        print(f"OK: {raw_path} (hidden={hidden}, inputs={inputs}) -> {quant_path} weight region byte-identical ({data_end} bytes)")
         return
 
     if not args.out or not args.raws:
         ap.error("need --out and at least one raw.bin")
     hidden = None
+    inputs = None
     acc = None
     for path in args.raws:
-        h, w = load_raw(path)
+        h, inp, w = load_raw(path)
         if hidden is None:
-            hidden = h
-        elif h != hidden:
-            sys.exit(f"{path}: hidden width {h} does not match {hidden}")
+            hidden, inputs = h, inp
+        elif h != hidden or inp != inputs:
+            sys.exit(f"{path}: architecture hidden={h} inputs={inp} does not match hidden={hidden} inputs={inputs}")
         if acc is None:
             acc = w
         else:
@@ -98,9 +107,9 @@ def main():
                 acc[i] += v
     inv = 1.0 / len(args.raws)
     acc = [v * inv for v in acc]
-    blob = quantise(hidden, acc)
+    blob = quantise(hidden, inputs, acc)
     open(args.out, "wb").write(blob)
-    print(f"wrote {args.out} ({len(blob)} bytes, hidden={hidden}) averaging {len(args.raws)} checkpoints")
+    print(f"wrote {args.out} ({len(blob)} bytes, hidden={hidden}, inputs={inputs}) averaging {len(args.raws)} checkpoints")
 
 
 if __name__ == "__main__":

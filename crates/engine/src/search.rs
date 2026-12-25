@@ -17,6 +17,7 @@ use cozy_chess::{
 use crate::eval::{self, MATERIAL};
 use crate::nnue::{Accumulator, AccumulatorLarge, Network, HIDDEN_SIZE, HIDDEN_SIZE_LARGE};
 use crate::syzygy::{Syzygy, TB_WIN};
+use crate::threats;
 use crate::tt::{
     TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER, MATE_SCORE, MATE_THRESHOLD,
 };
@@ -942,6 +943,113 @@ impl Searcher {
         }
     }
 
+    /// Applies the difference between parent and child threat relations to the
+    /// accumulators at `ply + 1` (piece-square features already updated).
+    /// When the side to move moved its king, that perspective's threat
+    /// orientation changed, so its whole accumulator is rebuilt from `rel_next`.
+    fn apply_threat_diff(
+        net: &Network,
+        rel_prev: &[u32],
+        rel_next: &[u32],
+        us: Color,
+        king_moved: bool,
+        child: &Board,
+        acc_next: &mut [Accumulator; 2],
+    ) {
+        for perspective in [Color::White, Color::Black] {
+            let p = perspective as usize;
+            if king_moved && perspective == us {
+                net.refresh_perspective_with_rels(child, perspective, rel_next, &mut acc_next[p]);
+                continue;
+            }
+            let king = child.king(perspective);
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < rel_prev.len() || j < rel_next.len() {
+                let ord = match (rel_prev.get(i), rel_next.get(j)) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => break,
+                };
+                match ord {
+                    std::cmp::Ordering::Less => {
+                        let idx = threats::index_for_perspective(rel_prev[i], perspective, king);
+                        if idx < threats::DIMENSIONS {
+                            acc_next[p].remove_feature(threats::OFFSET + idx, net);
+                        }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let idx = threats::index_for_perspective(rel_next[j], perspective, king);
+                        if idx < threats::DIMENSIONS {
+                            acc_next[p].add_feature(threats::OFFSET + idx, net);
+                        }
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 256-wide variant of [`Self::apply_threat_diff`].
+    fn apply_threat_diff_large(
+        net: &Network,
+        rel_prev: &[u32],
+        rel_next: &[u32],
+        us: Color,
+        king_moved: bool,
+        child: &Board,
+        acc_next: &mut [AccumulatorLarge; 2],
+    ) {
+        let weights = net.feature_weights_large();
+        for perspective in [Color::White, Color::Black] {
+            let p = perspective as usize;
+            if king_moved && perspective == us {
+                net.refresh_perspective_large_with_rels(
+                    child,
+                    perspective,
+                    rel_next,
+                    &mut acc_next[p],
+                );
+                continue;
+            }
+            let king = child.king(perspective);
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < rel_prev.len() || j < rel_next.len() {
+                let ord = match (rel_prev.get(i), rel_next.get(j)) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => break,
+                };
+                match ord {
+                    std::cmp::Ordering::Less => {
+                        let idx = threats::index_for_perspective(rel_prev[i], perspective, king);
+                        if idx < threats::DIMENSIONS {
+                            acc_next[p].remove_row(&weights[threats::OFFSET + idx].vals);
+                        }
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let idx = threats::index_for_perspective(rel_next[j], perspective, king);
+                        if idx < threats::DIMENSIONS {
+                            acc_next[p].add_row(&weights[threats::OFFSET + idx].vals);
+                        }
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn make_move(&mut self, ply: usize, mv: Move, meta: u8) {
         let us = self.board.side_to_move();
@@ -971,10 +1079,10 @@ impl Searcher {
             // Start the child's TT fetch now: the accumulator update below
             // provides latency cover before the child calls `probe`.
             tt.prefetch(key);
-            if let Some(Network::PlainLarge(n)) = net.as_deref() {
+            if let Some(net_large) = net.as_deref().filter(|n| n.is_large()) {
                 let (before_l, rest_l) = acc_stack_large.split_at_mut(ply + 1);
                 Self::update_accumulators_large(
-                    &n.feature_weights,
+                    net_large.feature_weights_large(),
                     us,
                     is_castle,
                     &before_l[ply],
@@ -982,6 +1090,23 @@ impl Searcher {
                     mv,
                     meta,
                 );
+                if net_large.has_threats() {
+                    let parent_view = threats::BoardView::from_board(&board_stack[ply]);
+                    let child_view = threats::BoardView::from_board(board);
+                    let mut rel_prev = [0u32; threats::MAX_ACTIVE];
+                    let mut rel_next = [0u32; threats::MAX_ACTIVE];
+                    let n_prev = threats::relations_into(&parent_view, &mut rel_prev);
+                    let n_next = threats::relations_into(&child_view, &mut rel_next);
+                    Self::apply_threat_diff_large(
+                        net_large,
+                        &rel_prev[..n_prev],
+                        &rel_next[..n_next],
+                        us,
+                        meta_moved(meta) == Piece::King,
+                        board,
+                        &mut rest_l[0],
+                    );
+                }
             } else {
                 let (before, rest) = acc_stack.split_at_mut(ply + 1);
                 Self::update_accumulators(
@@ -994,6 +1119,23 @@ impl Searcher {
                     mv,
                     meta,
                 );
+                if let Some(net_t) = net.as_deref().filter(|n| n.has_threats()) {
+                    let parent_view = threats::BoardView::from_board(&board_stack[ply]);
+                    let child_view = threats::BoardView::from_board(board);
+                    let mut rel_prev = [0u32; threats::MAX_ACTIVE];
+                    let mut rel_next = [0u32; threats::MAX_ACTIVE];
+                    let n_prev = threats::relations_into(&parent_view, &mut rel_prev);
+                    let n_next = threats::relations_into(&child_view, &mut rel_next);
+                    Self::apply_threat_diff(
+                        net_t,
+                        &rel_prev[..n_prev],
+                        &rel_next[..n_next],
+                        us,
+                        meta_moved(meta) == Piece::King,
+                        board,
+                        &mut rest[0],
+                    );
+                }
             }
         }
     }
@@ -2138,6 +2280,163 @@ mod tests {
             rng ^= rng << 17;
             let mv = legal[(rng as usize) % legal.len()];
             board.play_unchecked(mv);
+        }
+    }
+
+    #[test]
+    fn threat_accumulators_match_reference_on_special_moves() {
+        use crate::nnue::reference_eval;
+        use crate::nnue::tests::{synthetic_threats_network, synthetic_threats_network_large};
+
+        let nets = [
+            Arc::new(synthetic_threats_network(2025)),
+            Arc::new(synthetic_threats_network_large(2026)),
+        ];
+        let lines: [(&str, &[&str]); 5] = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                &[
+                    "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1", "g8f6", "d2d3",
+                    "d7d6", "c1g5", "c8g4", "h2h3", "e8g8",
+                ],
+            ),
+            ("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3", &["e5f6"]),
+            ("8/P6k/8/8/8/8/8/K7 w - - 0 1", &["a7a8q"]),
+            ("1r5k/P7/8/8/8/8/8/K7 w - - 0 1", &["a7b8n"]),
+            ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", &["e1g1", "e8c8", "a1a8"]),
+        ];
+        for net in &nets {
+            for (fen, line) in lines {
+                let mut s = Searcher::new(4);
+                s.set_network(Some(Arc::clone(net)));
+                s.board = fen.parse().unwrap();
+                s.acc_stack[0] = [Accumulator::default(); 2];
+                s.acc_stack_large[0] = [AccumulatorLarge::default(); 2];
+                if net.is_large() {
+                    net.init_accumulators_large(&s.board, &mut s.acc_stack_large[0]);
+                } else {
+                    net.init_accumulators(&s.board, &mut s.acc_stack[0]);
+                }
+                for uci in line {
+                    let mv = cozy_chess::util::parse_uci_move(&s.board, uci).unwrap();
+                    let piece = s.board.piece_on(mv.from).unwrap();
+                    let victim =
+                        victim_piece(&s.board, mv.to, s.board.colors(!s.board.side_to_move()));
+                    let tactical = victim.is_some()
+                        || mv.promotion.is_some()
+                        || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
+                    let meta = pack_meta(piece, victim, !tactical);
+                    s.make_move(0, mv, meta);
+                    let stm = s.board.side_to_move() as usize;
+                    let incremental = if net.is_large() {
+                        let acc = &s.acc_stack_large[1];
+                        net.evaluate_large(&acc[stm], &acc[1 - stm])
+                    } else {
+                        let acc = &s.acc_stack[1];
+                        net.evaluate(&s.board, &acc[stm], &acc[1 - stm])
+                    };
+                    let reference = reference_eval(net, &s.board);
+                    assert_eq!(incremental, reference, "after {uci} in {fen}");
+                    s.board_stack[0] = s.board.clone();
+                    s.acc_stack[0] = s.acc_stack[1];
+                    s.acc_stack_large[0] = s.acc_stack_large[1];
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn threat_accumulators_match_reference_random_playout() {
+        use crate::nnue::reference_eval;
+        use crate::nnue::tests::{synthetic_threats_network, synthetic_threats_network_large};
+
+        for net in [
+            Arc::new(synthetic_threats_network(4242)),
+            Arc::new(synthetic_threats_network_large(4243)),
+        ] {
+            let mut s = Searcher::new(4);
+            s.set_network(Some(Arc::clone(&net)));
+            s.board = Board::startpos();
+            s.acc_stack[0] = [Accumulator::default(); 2];
+            s.acc_stack_large[0] = [AccumulatorLarge::default(); 2];
+            if net.is_large() {
+                net.init_accumulators_large(&s.board, &mut s.acc_stack_large[0]);
+            } else {
+                net.init_accumulators(&s.board, &mut s.acc_stack[0]);
+            }
+            let mut rng = 0x1234_5678_9ABC_DEF0u64;
+            let mut plies = 0usize;
+            while plies < 300 {
+                let mut legal = Vec::new();
+                s.board.generate_moves(|pm| {
+                    legal.extend(pm);
+                    false
+                });
+                if legal.is_empty() || s.board.halfmove_clock() > 80 {
+                    break;
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let mv = legal[(rng as usize) % legal.len()];
+                let piece = s.board.piece_on(mv.from).unwrap();
+                let victim = victim_piece(&s.board, mv.to, s.board.colors(!s.board.side_to_move()));
+                let tactical = victim.is_some()
+                    || mv.promotion.is_some()
+                    || (piece == Piece::Pawn && mv.from.file() != mv.to.file());
+                let meta = pack_meta(piece, victim, !tactical);
+                s.make_move(0, mv, meta);
+                let stm = s.board.side_to_move() as usize;
+                let incremental = if net.is_large() {
+                    let acc = &s.acc_stack_large[1];
+                    net.evaluate_large(&acc[stm], &acc[1 - stm])
+                } else {
+                    let acc = &s.acc_stack[1];
+                    net.evaluate(&s.board, &acc[stm], &acc[1 - stm])
+                };
+                assert_eq!(
+                    incremental,
+                    reference_eval(&net, &s.board),
+                    "mismatch at ply {plies} ({mv:?}) in {}",
+                    s.board
+                );
+                s.board_stack[0] = s.board.clone();
+                s.acc_stack[0] = s.acc_stack[1];
+                s.acc_stack_large[0] = s.acc_stack_large[1];
+                plies += 1;
+            }
+            assert!(plies > 50, "playout ended too early ({plies} plies)");
+        }
+    }
+
+    #[test]
+    fn search_eval_matches_reference_with_threats() {
+        use crate::nnue::tests::{synthetic_threats_network, synthetic_threats_network_large};
+
+        for net in [
+            Arc::new(synthetic_threats_network(778)),
+            Arc::new(synthetic_threats_network_large(779)),
+        ] {
+            let mut s = Searcher::new(4);
+            s.set_network(Some(Arc::clone(&net)));
+            s.verify_eval = true;
+            let fens = [
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+                "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            ];
+            for fen in fens {
+                let board: Board = fen.parse().unwrap();
+                let limits = SearchLimits {
+                    depth: Some(3),
+                    nodes: Some(1500),
+                    ..Default::default()
+                };
+                let res = s.search(&board, &[], &limits);
+                assert!(res.best_move.is_some(), "no move for {fen}");
+                s.clear_state();
+            }
         }
     }
 

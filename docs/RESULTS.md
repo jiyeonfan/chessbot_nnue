@@ -667,7 +667,8 @@ made games too short/decisive and was replaced.
 - `scripts/fetch_syzygy.sh` downloads the Lichess 3-4-5 WDL (`.rtbw`) and DTZ
   (`.rtbz`) tables (145 + 145 files) from
   `https://tablebase.lichess.ovh/tables/standard/3-4-5-{wdl,dtz}/` into
-  `third_party/syzygy/` (resumable; background job).
+  `third_party/syzygy/` (resumable; background job). Completed: 290 files,
+  939 MB, `SYZYGY_DOWNLOAD_DONE rc=0`.
 - Engine (`crates/engine/src/syzygy.rs`): `shakmaty` + `shakmaty-syzygy`
   probing, loaded from `SYZYGY_PATH` or the UCI `SyzygyPath` option. Positions
   with 3–5 pieces are probed in `negamax` and `qsearch`: a proven win/loss
@@ -676,6 +677,43 @@ made games too short/decisive and was replaced.
   enter <= 5-piece tablebase range, ending endgames early with exact outcomes.
 - Harness: exports `SYZYGY_PATH` automatically when `third_party/syzygy`
   contains the tables (both fastchess engines and datagen inherit it).
-- Unit tests cover FEN→shakmaty conversion and KQK win/loss/draw probes.
-- Threat features (`Full_Threats`-style piece-attack inputs) remain future
-  work (not implemented).
+- Unit tests cover FEN→shakmaty conversion and KQK win/loss/draw probes
+  (`cargo test --release -p engine syzygy` with `SYZYGY_PATH` set: both pass);
+  UCI smoke on KQK/KRK reports `score cp 24999`; datagen `--syzygy` 40-game
+  smoke run adjudicated without error.
+- `Wdl::signum()` maps cursed wins / blessed losses to ±1, so datagen
+  adjudication is WDL-based (not 50-move-rule DTZ-exact).
+
+### Threat features (Stockfish `FullThreats`-style, opt-in)
+
+- Engine `crates/engine/src/threats.rs`: 59,808 threat inputs following
+  Stockfish's layout (`lut1[attacker][attacked][from<to] + lut2[pt][from][to]`,
+  king-file horizontal mirror orientation, valid target categories). Same-type
+  non-pawn attacks are kept in both directions (Stockfish semi-excludes one
+  direction) so the active count is identical for both perspectives, which
+  bullet's paired stm/ntm `SparseInputType` API requires.
+- `NetworkThreats` / `NetworkThreatsLarge` (768+59,808 inputs, 128/256 hidden,
+  plain output; 15,508,288 / 31,016,512-byte exports) with incremental
+  relation-diff accumulator updates and a full refresh of the moving side's
+  perspective on king moves. Unit tests verify the relation diff against
+  from-scratch reference eval on castling, en passant, promotion, captures and
+  a 300-ply random playout, and trainer/engine feature-list equality on 10
+  FENs (both perspectives).
+- Trainer: `--threats true` selects `Chess768Threats`; `trainer parity`
+  auto-detects threat nets (smoke net max diff 14.17 cp, mean 3.68 cp;
+  16-superbatch nets `PARITY OK`). `scripts/swa.py` extended to threat layouts
+  (raw→quantised weight region byte-identical). Harness knob
+  `HARNESS_THREATS` (default 0).
+- **Result: negative at this data scale.** Same replay window, same seed,
+  same recipe (H=128, 16 sb, max_eval 1000, SWA last 2):
+  - threat vs plain candidate: **−104.87 ± 20.45 Elo** (1,000 games, 5000
+    nodes); training loss much lower (0.00103 vs 0.00299) → overfits.
+  - with bullet `init_with_effective_input_size(768)`: −161.92 ± 23.56 Elo
+    (800 games), worse.
+  - 4-superbatch threat net vs 16-superbatch plain: −47.63 ± 21.79 Elo (800
+    games), still negative.
+  - Cost: 16-sb training 205.7 s vs 41.6 s plain (~5×); engine bench
+    1.05M nps vs 4.19M (~4× slower) due to per-move relation enumeration/diff.
+  - The plain control itself scored −32.23 ± 20.81 Elo vs the incumbent on
+    this replay window (seed/window noise), so the same-data threat-vs-plain
+    comparison is the meaningful one. Kept opt-in, not adopted.
