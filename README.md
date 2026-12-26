@@ -172,7 +172,7 @@ Key harness defaults (all overridable via environment variables):
 | Paths | `data/replay`, `nets`, `logs`, `checkpoints`, `data/book.epd` | `HARNESS_REPLAY_DIR`, `HARNESS_NETS_DIR`, `HARNESS_LOG_DIR`, `HARNESS_CHECKPOINT_DIR`, `HARNESS_BOOK`, `HARNESS_STATE_FILE` |
 | Seed/gen | seed `1000 + gen`, gen from state | `HARNESS_SEED`, `HARNESS_GEN` |
 | Syzygy | 3-4-5 piece tables in `third_party/syzygy/`; auto-enabled when present (`SYZYGY_PATH` exported to engines and datagen); DTZ-aware tablebase scoring (`SyzygyDtz` UCI option, default on) | `SYZYGY_PATH`, `SYZYGY_DIR` (downloader) |
-| Policy | Learned move-ordering policy (`nets/policy.bin`, `policy_trainer`); exported as `POLICY_FILE` by default when the file exists (+18.5 +/- 13.9 Elo) | `HARNESS_POLICY`, `POLICY_FILE` |
+| Policy | Learned move-ordering policy (`$NETS_DIR/policy.bin`, `policy_trainer`); exported as `POLICY_FILE` by default when the file exists (+18.5 +/- 13.9 Elo); harness trains it from the replay window when missing | `HARNESS_POLICY`, `HARNESS_POLICY_FILE`, `HARNESS_TRAIN_POLICY`, `POLICY_FILE` |
 
 Every generation logs to `logs/gen-<N>.log` and `logs/sprt-gen-<N>.log`
 (PGN alongside). The harness logs `replay-window` and `scale:` lines with
@@ -214,6 +214,9 @@ hidden width (`H=256` needs 256M positions for 1M positions/neuron).
 - **Policy trainer** (`trainer/src/bin/policy_trainer.rs`): trains the linear
   move-ordering policy `nets/policy.bin` from recorded best moves; the engine
   loads it via `PolicyFile`/`POLICY_FILE` and adds its bonus to quiet moves.
+  `harness.sh` exports `$NETS_DIR/policy.bin` when present and trains it from
+  the replay window when missing (`HARNESS_TRAIN_POLICY=auto`; `1` retrains
+  every generation, `0` disables).
 - **H=512** plain nets (`--hidden 512`, 789,568-byte export) and compact
   threat inputs (`--compact-threats true`, 768 + 3,840 inputs, 1,180,480-byte
   export) are implemented and parity-tested.
@@ -234,8 +237,12 @@ state in `logs/harness_state.env` (one full generation per invocation):
 ./auto_harness.sh -10      # run 10 generations starting at NEXT_GEN
 ./auto_harness.sh -auto    # keep training until stopped
 ./auto_harness.sh -stop    # stop a running auto_harness.sh instance
+./auto_harness.sh -status  # state, incumbent sha256, running pid, last SPRT Elo
 ./auto_harness.sh --help
 ```
+
+After every generation `auto_harness.sh` logs whether it was promoted and the
+SPRT `Elo:` line from `logs/sprt-gen-<N>.log`.
 
 Safety kill / stop controls:
 

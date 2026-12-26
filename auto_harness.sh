@@ -5,6 +5,12 @@
 #   ./auto_harness.sh -<N>     run N generations starting at the current state
 #   ./auto_harness.sh -auto    run until stopped (Ctrl-C, stop file, or -stop)
 #   ./auto_harness.sh -stop    stop a running auto_harness.sh instance
+#   ./auto_harness.sh -status  print state, incumbent, running pid and last SPRT
+#
+# Each generation is one harness.sh run with the current defaults (tiered
+# datagen, trainable-only storage, mirroring, aux subset + priority weights,
+# 2x passes, warm start auto, SWA, learned policy, Syzygy DTZ, tuned search).
+# After every run the promotion outcome and the SPRT Elo line are logged.
 #
 # Safety kill:
 #   - Ctrl-C / SIGTERM / SIGHUP terminate the running harness and its children.
@@ -45,6 +51,8 @@ Modes:
              ${STATE_FILE} (e.g. -10).
   -auto      Run generations forever until stopped.
   -stop      Stop a running auto_harness.sh instance (via PID file).
+  -status    Print the harness state, incumbent net, running pid, and the
+             last SPRT Elo line.
   -h, --help Show this help.
 
 Environment overrides:
@@ -52,6 +60,7 @@ Environment overrides:
   AUTO_HARNESS_PID_FILE   PID file path (default: ${PID_FILE})
   AUTO_HARNESS_LOG        auto_harness log path (default: ${AUTO_LOG})
   HARNESS_LOG_DIR / HARNESS_STATE_FILE  used to locate state/logs
+  HARNESS_NETS_DIR        used by -status to locate incumbent.bin
 
 Safety kill:
   Ctrl-C/SIGTERM or \`touch ${STOP_FILE}\` terminates the running
@@ -91,6 +100,43 @@ state_summary() {
   last="$(state_value LAST_GEN)"
   printf 'NEXT_GEN=%s PROMOTIONS=%s LAST_GEN=%s' \
     "${next:-?}" "${promotions:-?}" "${last:-?}"
+}
+
+# Last "Elo: ..." line from a generation's SPRT log (empty if missing).
+sprt_summary() {
+  local gen="$1" log="$LOG_DIR/sprt-gen-${gen}.log"
+  if [ -f "$log" ]; then
+    grep -E '^Elo:' "$log" | tail -1
+  fi
+}
+
+do_status() {
+  echo "state: $(state_summary) (${STATE_FILE})"
+  local nets="${HARNESS_NETS_DIR:-$ROOT/nets}"
+  local inc="$nets/incumbent.bin"
+  if [ -f "$inc" ]; then
+    echo "incumbent: $inc size=$(stat -c %s "$inc") sha256=$(sha256sum "$inc" | awk '{print $1}')"
+  else
+    echo "incumbent: none"
+  fi
+  if [ -f "$PID_FILE" ]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      echo "running: pid $pid"
+    else
+      echo "running: no (stale pidfile $PID_FILE)"
+    fi
+  else
+    echo "running: no"
+  fi
+  local last log elo
+  last="$(state_value LAST_GEN)"
+  log="$LOG_DIR/sprt-gen-${last}.log"
+  if [ -n "$last" ] && [ -f "$log" ]; then
+    elo="$(grep -E '^Elo:' "$log" | tail -1)"
+    echo "last SPRT (gen $last): ${elo:-no result}"
+  fi
 }
 
 signal_child() {
@@ -249,6 +295,10 @@ case "$arg" in
   -stop|--stop|-kill|--kill)
     MODE="stop"
     ;;
+  -status|--status)
+    do_status
+    exit 0
+    ;;
   -h|--help)
     usage
     exit 0
@@ -292,6 +342,7 @@ if [ "$MODE" = "count" ]; then
       exit 130
     fi
     gen="$(current_gen)"
+    promotions_before="$(state_value PROMOTIONS)"
     log "generation $((done + 1))/$COUNT starting (NEXT_GEN=$gen)"
     run_harness
     rc=$?
@@ -306,6 +357,14 @@ if [ "$MODE" = "count" ]; then
       exit "$rc"
     fi
     done=$((done + 1))
+    promotions_after="$(state_value PROMOTIONS)"
+    result="$(sprt_summary "$gen")"
+    if [ -n "$promotions_before" ] && [ -n "$promotions_after" ] \
+      && [ "$promotions_after" -gt "$promotions_before" ] 2>/dev/null; then
+      log "generation $done/$COUNT result: PROMOTED (promotions $promotions_before -> $promotions_after)${result:+ | $result}"
+    else
+      log "generation $done/$COUNT result: not promoted${result:+ | $result}"
+    fi
     log "generation $done/$COUNT finished ($(state_summary))"
   done
   log "completed $COUNT generation(s); $(state_summary)"
@@ -324,6 +383,7 @@ while true; do
   fi
   run_no=$((run_no + 1))
   gen="$(current_gen)"
+  promotions_before="$(state_value PROMOTIONS)"
   log "auto run $run_no starting (NEXT_GEN=$gen)"
   run_harness
   rc=$?
@@ -336,6 +396,14 @@ while true; do
     log "ERROR: harness.sh exited $rc at gen $gen; stopping (safety)"
     cleanup_pidfile
     exit "$rc"
+  fi
+  promotions_after="$(state_value PROMOTIONS)"
+  result="$(sprt_summary "$gen")"
+  if [ -n "$promotions_before" ] && [ -n "$promotions_after" ] \
+    && [ "$promotions_after" -gt "$promotions_before" ] 2>/dev/null; then
+    log "auto run $run_no result: PROMOTED (promotions $promotions_before -> $promotions_after)${result:+ | $result}"
+  else
+    log "auto run $run_no result: not promoted${result:+ | $result}"
   fi
   log "auto run $run_no finished ($(state_summary))"
 done

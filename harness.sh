@@ -16,11 +16,6 @@ ROOT="$(pwd)"
 if [ -z "${SYZYGY_PATH:-}" ] && [ -s "$ROOT/third_party/syzygy/KQvK.rtbw" ] && [ -s "$ROOT/third_party/syzygy/KQvK.rtbz" ]; then
   export SYZYGY_PATH="$ROOT/third_party/syzygy"
 fi
-# Optional learned move-ordering policy for the engines: explicit path or
-# opt-in HARNESS_POLICY=1 with nets/policy.bin.
-if [ -z "${POLICY_FILE:-}" ] && [ "${HARNESS_POLICY:-1}" = "1" ] && [ -s "$ROOT/nets/policy.bin" ]; then
-  export POLICY_FILE="$ROOT/nets/policy.bin"
-fi
 
 # ---- Paths -----------------------------------------------------------------
 REPLAY_DIR="${HARNESS_REPLAY_DIR:-$ROOT/data/replay}"
@@ -35,9 +30,26 @@ BOOK="${HARNESS_BOOK:-$ROOT/data/book.epd}"
 ENGINE="$ROOT/target/release/engine"
 DATAGEN="$ROOT/target/release/datagen"
 TRAINER="$ROOT/target/release/trainer"
+POLICY_TRAINER="$ROOT/target/release/policy_trainer"
 FASTCHESS="$ROOT/fastchess"
 
 mkdir -p "$REPLAY_DIR" "$NETS_DIR" "$LOG_DIR" "$ARCHIVE_DIR" "$CHECKPOINT_DIR"
+
+# Learned move-ordering policy: enabled by default when $NETS_DIR/policy.bin
+# exists (or HARNESS_POLICY_FILE points to one); the engines pick it up via
+# POLICY_FILE. Set HARNESS_POLICY=0 to disable.
+POLICY="${HARNESS_POLICY:-1}"
+POLICY_FILE_CFG="${HARNESS_POLICY_FILE:-}"
+export_policy_if_present() {
+  if [ -z "${POLICY_FILE:-}" ] && [ "$POLICY" = "1" ]; then
+    if [ -n "$POLICY_FILE_CFG" ] && [ -s "$POLICY_FILE_CFG" ]; then
+      export POLICY_FILE="$POLICY_FILE_CFG"
+    elif [ -s "$NETS_DIR/policy.bin" ]; then
+      export POLICY_FILE="$NETS_DIR/policy.bin"
+    fi
+  fi
+}
+export_policy_if_present
 
 # ---- State -----------------------------------------------------------------
 NEXT_GEN=1
@@ -68,11 +80,12 @@ TIERED="${HARNESS_TIERED:-1}"
 CHEAP_NODES="${HARNESS_CHEAP_NODES:-2000}"
 # Write only positions passing the training filter (splits games into runs).
 STORE_TRAINABLE="${HARNESS_STORE_TRAINABLE:-1}"
-# Append N-ply Syzygy-labeled sample games at <=5-piece game end.
+# Append N-ply Syzygy-labeled sample games at <=5-piece game end. Default off:
+# a 0.85%-of-data ablation showed removing them gained +26.8 +/- 18.9 Elo.
 TB_SAMPLES="${HARNESS_TB_SAMPLES:-0}"
 TB_LABEL_CP="${HARNESS_TB_LABEL_CP:-900}"
-# Datagen opening book: UHO Lichess 4852 EPD when present (diverse openings),
-# else the SPRT book.
+# Datagen opening book: UHO Lichess 4852 EPD when present (data/book.epd is
+# byte-identical to it), else the SPRT book.
 DATAGEN_BOOK="${HARNESS_DATAGEN_BOOK:-}"
 if [ -z "$DATAGEN_BOOK" ]; then
   if [ -f "$ROOT/data/UHO_Lichess_4852_v1.epd" ]; then
@@ -86,7 +99,10 @@ fi
 # generations (~70M trainable positions) under the 1 GB byte cap.
 MAX_SHARDS="${HARNESS_MAX_SHARDS:-576}"
 MAX_DATA_MB="${HARNESS_MAX_DATA_MB:-1024}"
-HIDDEN_SIZE=128
+# Learned move-ordering policy training: "auto" trains $NETS_DIR/policy.bin
+# from the replay window when it is missing, "1" retrains every generation,
+# "0" never trains (an existing policy file is still exported when POLICY=1).
+TRAIN_POLICY="${HARNESS_TRAIN_POLICY:-auto}"
 
 TRAIN_THREADS="${HARNESS_TRAIN_THREADS:-4}"
 TRAIN_BUFFER_MB="${HARNESS_TRAIN_BUFFER_MB:-256}"
@@ -125,7 +141,8 @@ AUX_FRAC="${HARNESS_AUX_FRAC:-0.1}"
 WEIGHT_CONTESTED="${HARNESS_WEIGHT_CONTESTED:-1.0}"
 WEIGHT_SIGMA="${HARNESS_WEIGHT_SIGMA:-150}"
 # Warm start: "auto" (default) uses checkpoints/incumbent when its exported net
-# matches the candidate architecture, else trains from scratch; empty disables.
+# matches the candidate architecture, else the newest size-matching
+# checkpoints/g*/quantised.bin, else trains from scratch; empty disables.
 INIT_FROM="${HARNESS_INIT_FROM:-auto}"
 # Data-selection filters (Stockfish nnue-pytorch style): skip decided
 # positions / low-material positions / random fraction, and loss function.
@@ -140,7 +157,8 @@ LOSS_POW="${HARNESS_LOSS_POW:-2.434}"
 LOSS_ASYM="${HARNESS_LOSS_ASYM:-0.2287}"
 # Stochastic weight averaging: save checkpoints every SWA_SAVE_RATE
 # superbatches and average the last SWA_LAST checkpoints into the candidate
-# (plain 128-hidden net, SUPERBATCHES >= 8 and divisible by the save rate).
+# (supported for plain 128/256/512 and threat/compact nets; skipped for
+# input-bucket nets, SUPERBATCHES < 8, or non-divisible save rates).
 SWA="${HARNESS_SWA:-1}"
 SWA_LAST="${HARNESS_SWA_LAST:-2}"
 SWA_SAVE_RATE=4
@@ -283,6 +301,18 @@ if [ "$shard_count" -eq 0 ]; then
   exit 1
 fi
 
+# ---- 2b. Learned move-ordering policy (optional) ---------------------------
+if [ "$TRAIN_POLICY" = "1" ] || { [ "$TRAIN_POLICY" = "auto" ] && [ ! -s "$NETS_DIR/policy.bin" ]; }; then
+  log "policy: training $NETS_DIR/policy.bin from $REPLAY_DIR"
+  if pol_out=$("$POLICY_TRAINER" --data "$REPLAY_DIR" --out "$NETS_DIR/policy.bin" \
+      --negatives 2 --lr 0.05 --scale 2000 --seed "$SEED" 2>&1 | tee -a "$GEN_LOG" | tail -1); then
+    log "policy: ${pol_out#policy: }"
+  else
+    log "WARN: policy_trainer failed; continuing without a new policy"
+  fi
+  export_policy_if_present
+fi
+
 # ---- 3. Train candidate ----------------------------------------------------
 rm -f "$CANDIDATE"
 train_extra=()
@@ -371,7 +401,7 @@ else
   incumbent_name="pst"
 fi
 
-log "sprt: candidate vs $incumbent_name rounds=$SPRT_ROUNDS nodes=$SPRT_NODES concurrency=$SPRT_CONCURRENCY bounds=[$SPRT_ELO0,$SPRT_ELO1] alpha=$SPRT_ALPHA beta=$SPRT_BETA"
+log "sprt: candidate vs $incumbent_name rounds=$SPRT_ROUNDS nodes=$SPRT_NODES concurrency=$SPRT_CONCURRENCY bounds=[$SPRT_ELO0,$SPRT_ELO1] alpha=$SPRT_ALPHA beta=$SPRT_BETA policy=${POLICY_FILE:-off} syzygy=${SYZYGY_PATH:-off}"
 set +e
 "$FASTCHESS" \
   -engine cmd="$ENGINE" name=candidate option.Hash="$SPRT_HASH" option.EvalFile="$CANDIDATE" \
