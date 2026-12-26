@@ -898,3 +898,11 @@ enabled (+18.5 Elo both sides) and DTZ default:
   (H=256, 394,816 bytes, SWA); state now `NEXT_GEN=59, PROMOTIONS=12,
   LAST_GEN=58`; `checkpoints/incumbent` holds the gen-58 checkpoint for
   automatic warm starts.
+
+**Post-gen-58 default change:** the harness deep budget `HARNESS_NODES` was
+lowered from 13,000 to **6,500** (cheap nodes kept at 2,000) to trade back
+datagen CPU: tiered at 6.5k/2k averages ~0.57*6.5k + 0.43*2k = ~4.5k nodes per
+position (about 30% fewer nodes than the old uniform 6.5k baseline, versus
++45% for the 13k deep default), while still giving trainable positions the
+full 6.5k deep search and score-stop. Gen-59 onward uses tiered 6.5k / 2k;
+the gen-58 promotion used 13k deep.
