@@ -51,6 +51,8 @@ ladder:
     - elo: 1800
     - elo: 2100
     - elo: 2400
+    - elo: 2700
+    - elo: 3000
 
 # Per-run artifacts: <output_dir>/<timestamp>/{elo-*.pgn,elo-*.log,summary.md,summary.json}
 output_dir: logs/h2h
