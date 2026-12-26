@@ -9,10 +9,15 @@ local:
   cmd: target/release/engine
   name: chessbot
   # Set to null to use the handcrafted PST evaluation instead.
+  # Currently the gen-58 H=256 incumbent (394,816 bytes).
   eval_file: nets/incumbent.bin
   options:
     Hash: 32
     Threads: 1
+    # DTZ-aware Syzygy scoring (default true). Syzygy tables and the learned
+    # move-ordering policy are auto-exported by h2h.sh via SYZYGY_PATH /
+    # POLICY_FILE when third_party/syzygy and nets/policy.bin exist.
+    SyzygyDtz: true
 
 stockfish:
   # Override with STOCKFISH_BIN=/path/to/stockfish if you keep it elsewhere.

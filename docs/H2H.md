@@ -25,7 +25,13 @@ separate from the self-play gating loop in `harness.sh`.
 
 - `fastchess` at `./fastchess` (see `scripts/build_fastchess_book.sh`).
 - Opening book `data/book.epd`.
-- Built engine `target/release/engine` and (optionally) `nets/incumbent.bin`.
+- Built engine `target/release/engine` and (optionally) `nets/incumbent.bin`
+  (currently the gen-58 H=256 incumbent).
+- Optional Syzygy 3-4-5 tables in `third_party/syzygy/` and the learned
+  move-ordering policy `nets/policy.bin`. `h2h.sh` auto-exports them as
+  `SYZYGY_PATH` / `POLICY_FILE` for the local engine (same defaults as
+  `harness.sh`; override the env vars or set `H2H_POLICY=0` to disable the
+  policy). DTZ scoring is on by default (`SyzygyDtz: true` in `h2h.yaml`).
 - Python 3 with PyYAML (`python3 -c "import yaml"`).
 - A Stockfish binary. Fetch the official prebuilt Linux x86-64 release with:
 
