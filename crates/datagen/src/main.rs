@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use engine::cozy_chess::{self, Board, Color, Move, Piece, Rank, Square};
 use engine::eval;
-use engine::nnue::{Accumulator, Network};
+use engine::nnue::{Accumulator, AccumulatorHuge, AccumulatorLarge, Network};
 use engine::search::{Searcher, SearchLimits};
 use viriformat::chess::board::{Board as VBoard, DrawType, GameOutcome, WinType};
 use viriformat::chess::chessmove::{Move as VMove, MoveFlags};
@@ -502,6 +502,24 @@ impl HyperLogLog {
     }
 }
 
+/// Static evaluation of `board` with any supported network width (128, 256,
+/// 512 or threat/compact nets), using a fresh accumulator pair.
+fn eval_with_net(net: &Network, board: &Board, stm: Color) -> i32 {
+    if net.is_huge() {
+        let mut acc = [AccumulatorHuge::default(); 2];
+        net.init_accumulators_huge(board, &mut acc);
+        return net.evaluate_huge(&acc[stm as usize], &acc[1 - stm as usize]);
+    }
+    if net.is_large() {
+        let mut acc = [AccumulatorLarge::default(); 2];
+        net.init_accumulators_large(board, &mut acc);
+        return net.evaluate_large(&acc[stm as usize], &acc[1 - stm as usize]);
+    }
+    let mut acc = [Accumulator::default(); 2];
+    net.init_accumulators(board, &mut acc);
+    net.evaluate(board, &acc[stm as usize], &acc[1 - stm as usize])
+}
+
 /// Picks a random move among the top `candidates` legal moves within `margin`
 /// cp of the best move, mirroring Stockfish's gensfen `random_multi_pv` +
 /// `random_multi_pv_diff`: every legal move is ranked by static eval, the top
@@ -542,11 +560,7 @@ fn random_top_move(
         let stm = child.side_to_move();
         let value = match child.status() {
             cozy_chess::GameStatus::Ongoing => match net.as_deref() {
-                Some(n) => {
-                    let mut acc = [Accumulator::default(); 2];
-                    n.init_accumulators(&child, &mut acc);
-                    n.evaluate(&child, &acc[stm as usize], &acc[1 - stm as usize])
-                }
+                Some(n) => eval_with_net(n, &child, stm),
                 None => eval::evaluate(&child),
             },
             cozy_chess::GameStatus::Won => return Some(mv), // immediate mate
@@ -1632,6 +1646,23 @@ mod tests {
         assert!(!label_kept(&cfg, &b, quiet, 1200));
         let capture = cozy_chess::util::parse_uci_move(&b, "a1a8").unwrap();
         assert!(!label_kept(&cfg, &b, capture, 20));
+    }
+
+    #[test]
+    fn eval_with_net_handles_all_widths() {
+        // Regression: datagen's opening static eval used the 128-wide
+        // accumulator unconditionally and panicked on H=256/H=512 incumbents.
+        let board = Board::startpos();
+        let stm = board.side_to_move();
+        for size in [
+            engine::nnue::NETWORK_SIZE,
+            engine::nnue::NETWORK_SIZE_LARGE,
+            engine::nnue::NETWORK_SIZE_HUGE,
+        ] {
+            // A zero-filled buffer is a valid (all-zero) quantized network.
+            let net = Network::from_bytes(&vec![0u8; size]).expect("zero network loads");
+            assert_eq!(eval_with_net(&net, &board, stm), 0);
+        }
     }
 
     #[test]
